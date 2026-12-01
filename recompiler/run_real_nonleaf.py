@@ -141,6 +141,17 @@ def generated_sources(scratch, code, plt, name, call_pc, offsets):
         'c5 e5 eb d2 '            # vpor ymm2, ymm3, ymm2
         'c5 f8 77 '               # vzeroupper
         'c5 fe 7f 97 40010000 '    # vmovdqu [rdi + 320], ymm2
+        'c4 e2 7d 18 57 20 '      # vbroadcastss ymm2, [rdi + 32]
+        'c5 fc 11 97 60010000 '    # vmovups [rdi + 352], ymm2
+        'c4 e3 61 21 e2 a1 '      # vinsertps xmm4, xmm3, xmm2, 0xa1
+        'c4 e3 69 21 6f 28 31 '   # vinsertps xmm5, xmm2, [rdi + 40], 0x31
+        'c5 fc 11 a7 80010000 '    # vmovups [rdi + 384], ymm4
+        'c5 fc 11 af a0010000 '    # vmovups [rdi + 416], ymm5
+        'c5 f8 2e 57 24 77 02 0f0b ' # vucomiss xmm2,[rdi + 36]; ja over UD2
+        'c5 f8 2e 57 20 74 02 0f0b ' # vucomiss xmm2,[rdi + 32]; je over UD2
+        'c5 f8 2e 97 c0010000 7a 02 0f0b ' # vucomiss xmm2,[rdi + 448]; jp over UD2
+        'c4 e3 61 4a ea 40 '    # vblendvps xmm5,xmm3,xmm2,xmm4
+        'c5 fc 11 af d0010000 ' # vmovups [rdi + 464],ymm5
         '48 83 f8 ff '            # cmp rax, -1
     )
     rip_call = move + call + scalar + b'\xc3'
@@ -196,7 +207,8 @@ def run(game, out):
                         scratch / 'nonleaf.ll', '-o', scratch / 'nonleaf.o'], check=True, timeout=60)
         vendor = json.loads((VENDOR / 'manifest.json').read_text())
         subprocess.run(['clang', '-arch', 'arm64', '-std=c11', *softfloat_inputs(vendor),
-                        *common, scratch / 'nonleaf.o', '-Wno-unused-parameter', '-Wno-unused-label',
+                        *common, scratch / 'nonleaf.o', ROOT / 'avx_compare.c',
+                        '-Wno-unused-parameter', '-Wno-unused-label',
                         '-o', scratch / 'arm64'], check=True, timeout=60)
         results = {}
         for name, arch in (('original', 'x86_64'), ('arm64', 'arm64')):

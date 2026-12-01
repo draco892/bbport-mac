@@ -20,7 +20,7 @@ typedef struct Rwlock {
     unsigned inflight;
     struct Rwlock *next;
 } Rwlock;
-typedef struct { int64_t seconds, nanoseconds; } GuestTime;
+typedef struct GuestTime { int64_t seconds, nanoseconds; } GuestTime;
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
 static Rwlock *registry;
 static size_t created, reads, writes, unlocks;

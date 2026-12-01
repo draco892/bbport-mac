@@ -5,8 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
-typedef struct { int64_t seconds, microseconds; } GuestTimeval;
-typedef struct { int32_t minuteswest, dsttime; } GuestTimezone;
+typedef struct GuestTimeval { int64_t seconds, microseconds; } GuestTimeval;
+typedef struct GuestTimezone { int32_t minuteswest, dsttime; } GuestTimezone;
 static ABI int guest_gettimeofday(GuestTimeval *value,GuestTimezone *zone) {
     struct timeval t;
     struct timezone z;

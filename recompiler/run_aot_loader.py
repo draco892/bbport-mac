@@ -19,20 +19,33 @@ TOP = ROOT.parent
 LIMIT = 512 * 1024 * 1024
 RETURN = CODE_BASE + LIMIT
 AVX_PROBE = LIMIT - 0x4000
-AVX_PROBE_CODE = bytes.fromhex('c5 ed ef d3 c5 f8 77 c3')  # vpxor ymm2,ymm2,ymm3; vzeroupper; ret
+AVX_PROBE_CODE = bytes.fromhex('c5 ed ef d3 c4 e2 7d 18 27 c5 f8 77 c3')
+AVX_PROBE_SITES = (0, 4, 9)
+# First AVX instruction rejected on the observed CUSA03173 startup path.
+EBOOT_AVX_BLOCKER = 0x103279b
 
 
 def avx_fragments(game, modules):
     # Start with an independent execution fixture and a few real sites per image.
-    sites = {AVX_PROBE: AVX_PROBE_CODE[:4], AVX_PROBE + 4: AVX_PROBE_CODE[4:7]}
+    sites = {AVX_PROBE + offset: decode_avx(AVX_PROBE_CODE, offset).raw for offset in AVX_PROBE_SITES}
     cs = Cs(CS_ARCH_X86, CS_MODE_64)
     for path, base in zip(IMAGES, [0, *(int(item['base'], 16) for item in modules)]):
         parsed = module(game / path)
         if base and not any(parsed['sha256'] == item['sha256'] and base == int(item['base'], 16)
                             for item in modules):
             raise ValueError(f'linked module changed while collecting AVX sites: {path}')
-        selected = set()
-        for address, size, offset in function_ranges(parsed['elf'], parsed['ph'])[0]:
+        selected, new_forms = set(), set()
+        ranges = function_ranges(parsed['elf'], parsed['ph'])[0]
+        if not base:
+            for address, size, offset in ranges:
+                if address <= EBOOT_AVX_BLOCKER < address + size:
+                    for instruction in cs.disasm(parsed['elf'][offset:offset + size], address):
+                        raw = bytes(instruction.bytes)
+                        fragment = decode_avx(raw, 0)
+                        if fragment and fragment.op == 'avx_blend' and fragment.raw == raw:
+                            sites[instruction.address] = raw
+                    break
+        for address, size, offset in ranges[:2048]:
             if not 4 <= size <= 2048:
                 continue
             for instruction in cs.disasm(parsed['elf'][offset:offset + size], address):
@@ -40,13 +53,18 @@ def avx_fragments(game, modules):
                 if raw[0] not in (0xc4, 0xc5) or instruction.mnemonic in selected:
                     continue
                 fragment = decode_avx(raw, 0)
-                if (fragment and fragment.raw == raw and fragment.memory is None and
+                if not fragment or fragment.raw != raw:
+                    continue
+                if fragment.op in ('avx_broadcast', 'avx_insert', 'avx_compare') and fragment.op not in new_forms:
+                    sites[base + instruction.address] = raw
+                    new_forms.add(fragment.op)
+                if (len(selected) < 4 and fragment.memory is None and
                     fragment.op in ('avx_logic', 'avx_copy', 'avx_zero_upper')):
                     sites[base + instruction.address] = raw
                     selected.add(instruction.mnemonic)
-                if len(selected) == 4:
+                if len(selected) == 4 and len(new_forms) == 3:
                     break
-            if len(selected) == 4:
+            if len(selected) == 4 and len(new_forms) == 3:
                 break
     return sites
 
@@ -61,6 +79,9 @@ def run(game, out, *, startup=False):
         for script in ('prepare.py', 'link_modules.py'):
             subprocess.run([sys.executable, TOP / 'scripts' / script, game, '--out', folder],
                            check=True, timeout=120)
+        if startup:
+            subprocess.run([sys.executable, TOP / 'scripts/content_profile.py', game, '--out', folder],
+                           check=True, timeout=60)
         modules = json.loads((folder / 'link.json').read_text())['modules']
         if len(modules) != 2 or modules[1]['sha256'] != MODULE_SHA:
             raise ValueError('unexpected linked module layout')
@@ -81,7 +102,8 @@ def run(game, out, *, startup=False):
         (folder / 'fios.ll').write_text(ir)
         constants = dict(AOT_BASE=CODE_BASE, AOT_RETURN=RETURN, AOT_MODULE_BASE=base,
                          AOT_OFFSET=entry, AOT_PLT=target, AOT_GOT=base + offsets['GOT_OFFSET'],
-                         AOT_LIBC_FINISH=libc_finish, AOT_AVX_PROBE=AVX_PROBE)
+                         AOT_LIBC_FINISH=libc_finish, AOT_AVX_PROBE=AVX_PROBE,
+                         AOT_AVX_PROBE_SITES=len(AVX_PROBE_SITES))
         header = [f'#define {key} UINT64_C({value})' for key, value in constants.items()]
         header += ['#define AOT_COND_NAME "2Tb92quprl0#p#J"',
                    'extern void entry_fios_cond(BbCpuState *, BbGuestRegions *, BbGuestMemory *);',
@@ -93,11 +115,21 @@ def run(game, out, *, startup=False):
         header.extend(f'extern void entry_avx_{offset:x}(BbCpuState *, BbGuestRegions *, BbGuestMemory *);'
                       for offset in fragments)
         header += ['static const struct { uint64_t offset; uint8_t size, bytes[15];',
+                   '    uint8_t memory_size, scale, rip_relative; int8_t base, index; int64_t displacement;',
                    '    void (*entry)(BbCpuState *, BbGuestRegions *, BbGuestMemory *);',
                    '} aot_avx_entries[] = {']
         for offset, raw in fragments.items():
             code_bytes = ', '.join(map(str, raw))
-            header.append(f'    {{ {offset}, {len(raw)}, {{ {code_bytes} }}, entry_avx_{offset:x} }},')
+            insn = decode_avx(raw, 0)
+            memory = insn.memory
+            descriptor = '0, 0, 0, -1, -1, 0'
+            if memory:
+                memory_size = insn.vector_bytes if insn.op == 'avx_blend' else insn.lane_bits // 8
+                descriptor = ', '.join(map(str, (memory_size, memory.scale, int(memory.rip_relative),
+                                                 memory.base if memory.base is not None else -1,
+                                                 memory.index if memory.index is not None else -1,
+                                                 memory.displacement)))
+            header.append(f'    {{ {offset}, {len(raw)}, {{ {code_bytes} }}, {descriptor}, entry_avx_{offset:x} }},')
         header += ['};']
         (folder / 'aot_entries.h').write_text('\n'.join(header) + '\n')
         subprocess.run(['clang', '-arch', 'arm64', '-O2', '-Wno-override-module',
@@ -109,7 +141,10 @@ def run(game, out, *, startup=False):
                         '-I', unicorn_root / 'include',
                         '-I', ROOT, '-I', folder, TOP / 'src/aot_loader.c', TOP / 'src/boot_image.c',
                         TOP / 'src/aot_startup.c', TOP / 'src/aot_memory.c', ROOT / 'state_regions.c',
-                        TOP / 'src/runtime_mutex.c', TOP / 'src/runtime_thread.c',
+                        ROOT / 'avx_compare.c',
+                        TOP / 'src/runtime_mutex.c', TOP / 'src/runtime_thread.c', TOP / 'src/runtime_rwlock.c',
+                        TOP / 'src/runtime_sema.c', TOP / 'src/runtime_time.c',
+                        TOP / 'src/runtime_content.c', TOP / 'src/runtime_file.c',
                         TOP / 'src/runtime_memory.c', TOP / 'src/runtime_imports.c',
                         folder / 'fios.o', unicorn_root / 'lib/libunicorn.a', '-lm',
                         '-o', binary], check=True, timeout=60)
@@ -121,7 +156,9 @@ def run(game, out, *, startup=False):
         (out / 'loader.log').write_text(result.stdout)
         print(result.stdout, end='')
         if startup:
-            result = subprocess.run([binary, folder / 'boot-linked.bin', '--startup'],
+            result = subprocess.run([binary, folder / 'boot-linked.bin', '--startup',
+                                     '--content-profile', folder / 'content.bin', '--app0', game,
+                                     '--user', out / 'user'],
                                     capture_output=True, text=True, timeout=60)
             (out / 'startup.log').write_text(result.stdout + result.stderr)
             print(result.stdout, end='')
@@ -131,7 +168,7 @@ def run(game, out, *, startup=False):
                            'AVX handoff verified')
             if result.returncode not in (0, 2) or not all(line in result.stdout for line in checkpoints):
                 raise ValueError(f'ARM64 startup did not reach its checkpoints; see {out / "startup.log"}')
-        for name in ('bb-probe-aot', 'boot-linked.bin'):
+        for name in ('bb-probe-aot', 'boot-linked.bin', *(['content.bin'] if startup else [])):
             (folder / name).replace(out / name)
 
 

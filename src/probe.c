@@ -503,17 +503,9 @@ static int probe_main(int argc, char **argv) {
         return 1;
     }
     if (content_profile) {
-        FILE *profile=fopen(content_profile,"rb");
-        unsigned char data[28];
-        if (!profile) fail("cannot open content profile");
-        if (fread(data,1,sizeof(data),profile)!=sizeof(data) || fgetc(profile)!=EOF || memcmp(data,"BBCONT01",8)) fail("invalid content profile");
-        fclose(profile);
-        uint32_t values[5];
-        for (unsigned i=0;i<5;++i) {
-            unsigned char *p=data+8+i*4;
-            values[i]=(uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;
-        }
-        runtime_content_configure(values);
+        const int profile = runtime_content_read_profile(content_profile);
+        if (profile < 0) fail("cannot open content profile");
+        if (!profile) fail("invalid content profile");
     }
     if (app0) {
         runtime_file_configure(app0, user_dir ? user_dir : "user");

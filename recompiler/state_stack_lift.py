@@ -18,7 +18,8 @@ MASK64 = (1 << 64) - 1
 AVX_FP = (0x58, 0x5c, 0x59, 0x5e)
 AVX_LOGIC = ('and', 'andnot', 'or', 'xor')
 AVX_PACKED_LOGIC = (0xdb, 0xdf, 0xeb, 0xef)
-AVX_OPS = ('avx_load', 'avx_store', 'avx_fp', 'avx_logic', 'avx_copy', 'avx_zero_upper')
+AVX_OPS = ('avx_load', 'avx_store', 'avx_fp', 'avx_logic', 'avx_copy', 'avx_zero_upper',
+           'avx_broadcast', 'avx_insert', 'avx_compare', 'avx_blend')
 
 
 @dataclass(frozen=True)
@@ -217,8 +218,7 @@ def decode_avx(code, pc):
     if vex not in (0xc4, 0xc5) or opcode + 1 >= len(code):
         return None
     extension = (~code[pc + 1] >> 5) & (4 if prefix == 2 else 7)
-    if prefix == 3 and code[pc + 1] & 31 != 1:
-        return None
+    opcode_map = code[pc + 1] & 31 if prefix == 3 else 1
     control = code[opcode - 1]
     pp = control & 3
     form = code[opcode]
@@ -226,6 +226,33 @@ def decode_avx(code, pc):
     reg = ((modrm >> 3) & 7) | ((extension & 4) << 1)
     rhs = (modrm & 7) | ((extension & 1) << 3)
     width = 32 if control & 4 else 16
+    if opcode_map in (2, 3) and pp == 1 and not control & 0x80:
+        broadcast = opcode_map == 2 and form in (0x18, 0x19) and control & 0x78 == 0x78
+        insert = opcode_map == 3 and form == 0x21 and width == 16
+        blend = opcode_map == 3 and form in (0x4a, 0x4b, 0x4c)
+        if broadcast or insert or blend:
+            if broadcast and form == 0x19 and width != 32:
+                return None
+            address, end = None, opcode + 2
+            if modrm >> 6 != 3:
+                address, end = decode_address(code, end, modrm, extension, allow_rip=True)
+            immediate = insert or blend
+            if immediate and end == len(code):
+                raise ValueError('truncated VEX immediate')
+            op = 'avx_insert' if insert else 'avx_blend' if blend else 'avx_broadcast'
+            lane = {0x4a: 32, 0x4b: 64, 0x4c: 8}[form] if blend else (64 if broadcast and form == 0x19 else 32)
+            return Instruction(pc, code[pc:end + immediate], op,
+                               reg=reg, amount=code[end] if immediate else 0, memory=address,
+                               vector_lhs=(~control >> 3) & 15, vector_rhs=rhs,
+                               vector_bytes=width, lane_bits=lane)
+    if opcode_map != 1:
+        return None
+    if form in (0x2e, 0x2f) and pp <= 1 and width == 16 and control & 0x78 == 0x78:
+        address, end = None, opcode + 2
+        if modrm >> 6 != 3:
+            address, end = decode_address(code, end, modrm, extension, allow_rip=True)
+        return Instruction(pc, code[pc:end], 'avx_compare', reg=reg, amount=form & 1,
+                           memory=address, vector_rhs=rhs, lane_bits=64 if pp else 32)
     if form in AVX_FP or (pp <= 1 and 0x54 <= form <= 0x57) or (pp == 1 and form in AVX_PACKED_LOGIC):
         arithmetic = form in AVX_FP
         scalar = arithmetic and pp > 1
@@ -313,8 +340,8 @@ def analyze(specification, *, real=False, image_limit=0x10000):
         code = function['code']
         if specification[name].get('avx_fragment'):
             insn = decode_avx(code, 0) if real and code else None
-            if insn is None or insn.raw != code or insn.memory is not None:
-                raise ValueError('an AVX fragment must be one register-only instruction')
+            if insn is None or insn.raw != code:
+                raise ValueError('an AVX fragment must be one supported instruction')
             decoded[name] = [insn]
         else:
             if address in addresses: raise ValueError('duplicate function address')
@@ -525,6 +552,8 @@ def lift(specification, *, mapped=False, real=False, image_limit=0x10000, root_r
         module += ['declare ptr @bb_regions_ymm_high(ptr, i32)', 'declare void @bb_regions_zero_ymm_high(ptr)']
     if any(insn.op in ('simd', 'avx_fp') for body in decoded.values() for insn in body):
         module.append(simd_declarations())
+    if any(insn.op == 'avx_compare' for body in decoded.values() for insn in body):
+        module.append('declare i64 @bb_avx_compare(i64, i64, i32, i32, ptr)')
     if any(function.get('host_callbacks') for function in specification.values()):
         module.append('declare void @bb_state_host_callback(ptr, ptr, ptr, i64, ptr, ptr)')
     for name, instructions in decoded.items():
@@ -605,6 +634,16 @@ def lift(specification, *, mapped=False, real=False, image_limit=0x10000, root_r
             delta = emit(f'sub i64 {address}, {base}')
             return emit(f'getelementptr i8, ptr {buffer}, i64 {delta}')
 
+        def checked_mxcsr(pc):
+            mxptr = emit(f'getelementptr i8, ptr %state, i64 {OFFSETS["mxcsr"]}')
+            mx = emit(f'load i32, ptr {mxptr}, align 1')
+            masked = emit(f'and i32 {mx}, {0xffff0000 | 0x1f80}')
+            valid = emit(f'icmp eq i32 {masked}, 8064')
+            lines.extend([f'  br i1 {valid}, label %avx{pc}, label %bad_mxcsr{pc}',
+                          f'bad_mxcsr{pc}:', f'  store i32 10, ptr {status}, align 1',
+                          '  ret void', f'avx{pc}:'])
+            return mxptr
+
         lines.append('  br label %guest0')
         for insn in instructions:
             offset = functions[name]['address'] + insn.pc
@@ -657,16 +696,71 @@ def lift(specification, *, mapped=False, real=False, image_limit=0x10000, root_r
                 lines.append(f'  call void @{helper}(ptr %state)')
             elif insn.op == 'avx_zero_upper':
                 lines.append('  call void @bb_regions_zero_ymm_high(ptr %data)')
+            elif insn.op == 'avx_compare':
+                mxptr = checked_mxcsr(insn.pc)
+                lane = insn.lane_bits
+                right = xmm(insn.vector_rhs)
+                if insn.memory is not None:
+                    address, mapping = locate(insn.memory, next_pc)
+                    right = checked_host(address, mapping, 1, offset, lane // 8, f'avx_cmp{insn.pc}')
+                operands = []
+                for ptr in (xmm(insn.reg), right):
+                    val = emit(f'load i{lane}, ptr {ptr}, align 1')
+                    operands.append(val if lane == 64 else emit(f'zext i{lane} {val} to i64'))
+                compared = emit(f'call i64 @bb_avx_compare(i64 {operands[0]}, i64 {operands[1]}, i32 {lane}, i32 {insn.amount}, ptr {mxptr})')
+                flags = emit(f'load i64, ptr {flagptr}, align 1')
+                preserved = emit(f'and i64 {flags}, {-1 ^ 0x8d5}')
+                value = emit(f'or i64 {preserved}, {compared}')
+                lines.append(f'  store i64 {value}, ptr {flagptr}, align 1')
+            elif insn.op == 'avx_blend':
+                lane = insn.lane_bits
+                ty = f'<{128 // lane} x i{lane}>'
+                mask_reg = insn.amount >> 4
+                right = xmm(insn.vector_rhs)
+                if insn.memory is not None:
+                    address, mapping = locate(insn.memory, next_pc)
+                    right = checked_host(address, mapping, 1, offset, insn.vector_bytes, f'avx_blend{insn.pc}')
+
+                def blend_half(lhs, rhs, mask, dest):
+                    a, b, m = (emit(f'load {ty}, ptr {ptr}, align 1') for ptr in (lhs, rhs, mask))
+                    select = emit(f'icmp slt {ty} {m}, zeroinitializer')
+                    value = emit(f'select <{128 // lane} x i1> {select}, {ty} {b}, {ty} {a}')
+                    lines.append(f'  store {ty} {value}, ptr {dest}, align 1')
+
+                blend_half(xmm(insn.vector_lhs), right, xmm(mask_reg), xmm(insn.reg))
+                upper = ymm_high(insn.reg)
+                if insn.vector_bytes == 32:
+                    high_right = (emit(f'getelementptr i8, ptr {right}, i64 16') if insn.memory is not None
+                                  else ymm_high(insn.vector_rhs))
+                    blend_half(ymm_high(insn.vector_lhs), high_right, ymm_high(mask_reg), upper)
+                else:
+                    lines.append(f'  store i128 0, ptr {upper}, align 1')
+            elif insn.op in ('avx_broadcast', 'avx_insert'):
+                lane = insn.lane_bits
+                ty = f'<{128 // lane} x i{lane}>'
+                if insn.memory is not None:
+                    address, mapping = locate(insn.memory, next_pc)
+                    source = checked_host(address, mapping, 1, offset, lane // 8, f'avx_lane{insn.pc}')
+                    item = emit(f'load i{lane}, ptr {source}, align 1')
+                else:
+                    vector = emit(f'load {ty}, ptr {xmm(insn.vector_rhs)}, align 1')
+                    item = emit(f'extractelement {ty} {vector}, i32 {insn.amount >> 6}')
+                if insn.op == 'avx_insert':
+                    lhs = emit(f'load {ty}, ptr {xmm(insn.vector_lhs)}, align 1')
+                    value = emit(f'insertelement {ty} {lhs}, i32 {item}, i32 {(insn.amount >> 4) & 3}')
+                    for i in range(4):
+                        if (insn.amount >> i) & 1:
+                            value = emit(f'insertelement {ty} {value}, i32 0, i32 {i}')
+                else:
+                    seeded = emit(f'insertelement {ty} poison, i{lane} {item}, i32 0')
+                    value = emit(f'shufflevector {ty} {seeded}, {ty} poison, <{128 // lane} x i32> zeroinitializer')
+                lines.append(f'  store {ty} {value}, ptr {xmm(insn.reg)}, align 1')
+                upper = value if insn.vector_bytes == 32 else 'zeroinitializer'
+                lines.append(f'  store {ty} {upper}, ptr {ymm_high(insn.reg)}, align 1')
             elif insn.op in ('avx_fp', 'avx_logic', 'avx_copy'):
                 arithmetic = insn.op == 'avx_fp'
                 if arithmetic:
-                    mxptr = emit(f'getelementptr i8, ptr %state, i64 {OFFSETS["mxcsr"]}')
-                    mx = emit(f'load i32, ptr {mxptr}, align 1')
-                    masked = emit(f'and i32 {mx}, {0xffff0000 | 0x1f80}')
-                    valid = emit(f'icmp eq i32 {masked}, 8064')
-                    lines += [f'  br i1 {valid}, label %avx{insn.pc}, label %bad_mxcsr{insn.pc}',
-                              f'bad_mxcsr{insn.pc}:', f'  store i32 10, ptr {status}, align 1',
-                              '  ret void', f'avx{insn.pc}:']
+                    mxptr = checked_mxcsr(insn.pc)
                 if insn.memory is not None:
                     address, mapping = locate(insn.memory, next_pc)
                     size = insn.lane_bits // 8 if insn.scalar else insn.vector_bytes

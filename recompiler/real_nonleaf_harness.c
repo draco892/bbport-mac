@@ -117,7 +117,7 @@ static void check_return(const BbCpuState *before, const BbCpuState *after) {
 }
 
 int main(void) {
-    unsigned char local_data[352], local_stack[512];
+    unsigned char local_data[496], local_stack[512];
     unsigned char *data = local_data, *stack = local_stack;
     unsigned char name[sizeof module_name];
     memcpy(name, module_name, sizeof name);
@@ -181,6 +181,7 @@ int main(void) {
     memcpy(data + 32, packed, sizeof packed);
     memset(data + 64, 0xa5, sizeof local_data - 64);
     put64(data + 256, UINT64_C(0x4010000000000000)); /* f64 4.0 */
+    put64(data + 448, UINT64_C(0x7fc00000)); /* f32 quiet NaN */
     const BbCpuState before = input(0, RIP_CALL_OFFSET, stack);
     BbCpuState cpu = before;
 #ifdef ORIGINAL
@@ -203,6 +204,14 @@ int main(void) {
     assert(!memcmp(data + 224, packed, sizeof packed));
     assert(get64(data + 288) == UINT64_C(0x4020000000000000) && !memcmp(data + 296, zero, sizeof zero));
     assert(!memcmp(data + 320, packed, 16) && !memcmp(data + 336, zero, 16));
+    const float broadcast[] = {1, 1, 1, 1, 1, 1, 1, 1};
+    const float insert_reg[] = {0, -2, 1, -4.75f};
+    const float insert_mem[] = {0, 1, 1, 3.5f};
+    assert(!memcmp(data + 352, broadcast, sizeof broadcast));
+    assert(!memcmp(data + 384, insert_reg, sizeof insert_reg) && !memcmp(data + 400, zero, 16));
+    assert(!memcmp(data + 416, insert_mem, sizeof insert_mem) && !memcmp(data + 432, zero, 16));
+    const float blended[] = {1, 1, 3.5f, 1};
+    assert(!memcmp(data + 464, blended, sizeof blended) && !memcmp(data + 480, zero, 16));
     printf("rip_call rax=%" PRIx64 " r8=%" PRIx64 " r9=%" PRIx64 " flags=%" PRIx64 " return=%" PRIx64 "\n",
            cpu.gpr[0], cpu.gpr[8], cpu.gpr[9], cpu.rflags & FLAGS, get64(stack + 496));
 

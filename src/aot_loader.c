@@ -151,8 +151,22 @@ static void tls_region(BbGuestRegions *regions, uint64_t address, uint64_t files
 }
 
 int main(int argc, char **argv) {
-    const int startup = argc == 3 && !strcmp(argv[2], "--startup");
-    if (argc != 2 && !startup) fail("usage: bb-probe-aot boot-linked.bin [--startup]");
+    int startup = 0;
+    const char *profile = NULL, *app0 = NULL, *user = NULL;
+    if (argc < 2) fail("usage: bb-probe-aot boot-linked.bin [--startup --content-profile file --app0 dir --user dir]");
+    for (int i = 2; i < argc; ++i) {
+        if (!strcmp(argv[i], "--startup")) startup = 1;
+        else if (!strcmp(argv[i], "--content-profile") && i + 1 < argc) profile = argv[++i];
+        else if (!strcmp(argv[i], "--app0") && i + 1 < argc) app0 = argv[++i];
+        else if (!strcmp(argv[i], "--user") && i + 1 < argc) user = argv[++i];
+        else fail("invalid startup option");
+    }
+    if (startup && (!profile || !app0 || !user))
+        fail("--startup requires --content-profile, --app0 and --user");
+    if (startup) {
+        if (runtime_content_read_profile(profile) != 1) fail("invalid content profile");
+        runtime_file_configure(app0, user);
+    }
     int translated = 0;
     size_t flag_size = sizeof translated;
     if (!sysctlbyname("sysctl.proc_translated", &translated, &flag_size, NULL, 0) && translated)

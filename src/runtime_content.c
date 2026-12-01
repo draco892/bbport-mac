@@ -25,6 +25,24 @@ void runtime_content_configure(const uint32_t values[5]) {
     }
     memcpy(parameters,values,sizeof(parameters)); configured=1;
 }
+int runtime_content_read_profile(const char *path) {
+    FILE *file = fopen(path, "rb");
+    if (!file) return -1;
+    unsigned char data[28];
+    const int valid = fread(data, 1, sizeof data, file) == sizeof data &&
+        fgetc(file) == EOF && !ferror(file) && !memcmp(data, "BBCONT01", 8);
+    fclose(file);
+    if (!valid) return 0;
+    uint32_t values[5];
+    for (unsigned i = 0; i < 5; ++i) {
+        const unsigned char *p = data + 8 + i * 4;
+        values[i] = (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+                    (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+    }
+    if (values[0] != 1 && values[0] != 3) return 0;
+    runtime_content_configure(values);
+    return 1;
+}
 static void require_provider(void) {
     if (!configured) { fputs("STOP: AppContent needs --content-profile\n",stderr); exit(21); }
 }
