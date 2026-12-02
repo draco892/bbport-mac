@@ -206,8 +206,16 @@ eboot, using the same runtime allocator as the x86 process and mirroring its
 changes into Unicorn. The memory probe covers physical aliases, read-only
 protection, unmap, and direct-memory release. The observed run initializes
 read-write locks, semaphores and AppContent, sets up thread attributes, and
-stops on the first `scePthreadCreate` request. Scheduling worker threads
-and allocating their guest TLS remain open.
+starts the guest worker `Core.Logging.BackgroundStrategy`. The current eboot
+run reaches the unresolved `sceUserServiceInitialize` import.
+
+Each guest worker has a host pthread, an x86 register context, a separate
+guarded guest stack, and a fresh copy of the static TLS templates. The workers
+take turns using the shared Unicorn engine and release it during blocking
+waits. Guest affinity and priority are stored as runtime attributes. The
+thread probe checks the guest TLS pointers, stack and handle, waits on a
+semaphore and a condition variable, and checks the value returned by join
+after both a normal return and `scePthreadExit`.
 
 Registered AVX sites are compiled ahead of time from the linked image's
 source modules. The runtime checks their exact bytes, exchanges YMM, RFLAGS

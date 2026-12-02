@@ -250,6 +250,14 @@ static ABI int32_t attr_get_stack(ThreadAttr **slot,uint64_t *size) {
     if (!a || !size) return ERR(22);
     *size=a->stack; return 0;
 }
+int32_t runtime_thread_options(void *attribute, BbThreadOptions *out) {
+    ThreadAttr *slot = attribute;
+    ThreadAttr *a = attribute ? find_attr(&slot) : NULL;
+    if ((attribute && !a) || !out) return ERR(22);
+    *out = a ? (BbThreadOptions){a->stack, a->guard, a->affinity, a->prio, a->detached}
+             : (BbThreadOptions){DEFAULT_STACK, 4096, 0x7f, DEFAULT_PRIO, 0};
+    return 0;
+}
 static ABI int32_t attr_set_detach(ThreadAttr **slot,int state) {
     ThreadAttr *a=find_attr(slot);
     if (!a || (state!=0 && state!=1)) return ERR(22);

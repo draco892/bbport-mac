@@ -25,6 +25,7 @@ typedef struct Sema {
 } Sema;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static Sema *registry;
+static int waits_stopped;
 static uint32_t next_id=1;
 static size_t created, deleted, acquired, signaled, timed_out;
 static Sema *find(uint32_t id) {
@@ -59,6 +60,7 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
     int32_t result=0;
     if (!s) result=ERR(3);
     else if (need<=0 || need>s->maximum) result=ERR(22);
+    else if (block && waits_stopped) result=ERR(85);
     else if (s->count>=need) { s->count-=need; ++acquired; }
     else if (!block) result=ERR(16);
     else if (timeout && !*timeout) { result=ERR(60); ++timed_out; }
@@ -128,6 +130,12 @@ static int32_t wake_all(Sema *s,int32_t result) {
         host_check(pthread_cond_signal(&w->event));
     }
     return count;
+}
+void runtime_sema_stop_waits(void) {
+    pthread_mutex_lock(&lock);
+    waits_stopped=1;
+    for (Sema *s=registry;s;s=s->next) wake_all(s,ERR(85));
+    pthread_mutex_unlock(&lock);
 }
 static ABI int32_t sem_cancel(uint32_t id,int32_t count,int32_t *waiters) {
     pthread_mutex_lock(&lock);

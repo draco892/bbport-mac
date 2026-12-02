@@ -4,6 +4,8 @@
 #include "aot_memory.h"
 #include "runtime.h"
 #include <inttypes.h>
+#include <pthread.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -14,6 +16,13 @@ enum { STACK_SIZE = 8 * 1024 * 1024, MAX_HANDLES = 65536, MAX_FINALIZERS = 1024,
 #define GUEST_ONCE_RETURN (GUEST_FINALIZER + 0x100)
 #define GUEST_ONCE_FIXTURE (GUEST_FINALIZER + 0x180)
 #define GUEST_ONCE_FIXTURE_CALLBACK (GUEST_FINALIZER + 0x1a0)
+#define GUEST_THREAD_FIXTURE (GUEST_FINALIZER + 0x200)
+#define THREAD_BASE UINT64_C(0x6a0000000)
+#define THREAD_STRIDE UINT64_C(0x2000000)
+#define THREAD_TLS_OFFSET (THREAD_STRIDE / 2)
+#define TLS_BASE UINT64_C(0x670000000)
+#define TLS_STRIDE UINT64_C(0x200000)
+#define MAX_WORKERS 64
 #define OPAQUE_BASE UINT64_C(0x690000000)
 
 typedef struct GuestAttr GuestAttr;
@@ -22,10 +31,51 @@ typedef struct GuestMutex GuestMutex;
 typedef struct ThreadAttr ThreadAttr;
 typedef struct Rwlock Rwlock;
 typedef struct GuestTime GuestTime;
-typedef enum { MUTEX, MUTEX_ATTR, THREAD_ATTR, COND, MAIN_THREAD, RWLOCK } HandleKind;
+typedef enum { MUTEX, MUTEX_ATTR, THREAD_ATTR, COND, MAIN_THREAD, RWLOCK, WORKER_THREAD } HandleKind;
 typedef struct { void *pointer; HandleKind kind; uint64_t generation; } HostHandle;
 typedef struct { uint64_t control, caller_sp; } OnceFrame;
+typedef struct CondWaiter {
+    struct CondWaiter *next;
+    uint64_t token;
+    int signaled;
+} CondWaiter;
+typedef struct Startup Startup;
+typedef struct Worker Worker;
 typedef struct {
+    OnceFrame once_frames[MAX_ONCE_DEPTH];
+    size_t once_depth;
+    uint64_t callback_entry;
+    int invalid_import, pending_aot, pending_avx, exit_requested;
+    uint32_t exit_code;
+    uint64_t fault_address;
+    int fault_size;
+    uc_context *cpu;
+    Worker *worker;
+    uint64_t stack_base, stack_size, tls_base;
+    uint64_t pending_import;
+    uint64_t args[6];
+    int explicit_thread_exit;
+    uint64_t thread_result;
+} Execution;
+
+typedef struct {
+    unsigned char *bytes;
+    uint64_t base, size;
+} ThreadMapping;
+
+struct Worker {
+    Startup *startup;
+    Execution exec;
+    pthread_t host;
+    uint64_t entry, argument, token, thread_pointer;
+    BbThreadOptions options;
+    ThreadMapping mappings[9];
+    size_t mapping_count;
+    int detached, joining, finished;
+    char name[32];
+};
+
+struct Startup {
     const BbBootImage *boot;
     BbGuestRegions *regions;
     uc_engine *engine;
@@ -34,16 +84,16 @@ typedef struct {
     uint64_t heap_api, finalizers[MAX_FINALIZERS];
     size_t finalizer_count, handle_count, handle_capacity, aot_calls, avx_calls;
     HostHandle *handles;
-    OnceFrame once_frames[MAX_ONCE_DEPTH];
-    size_t once_depth;
-    uint64_t callback_entry;
-    int verifying_once;
-    int invalid_import, pending_aot, pending_avx, exit_requested;
-    int booting_eboot;
-    uint32_t exit_code;
-    uint64_t fault_address;
-    int fault_size;
-} Startup;
+    Execution main, *active;
+    uc_context *initial_cpu;
+    pthread_mutex_t gate;
+    CondWaiter *cond_waiters;
+    Worker *workers[MAX_WORKERS];
+    size_t running_workers, workers_started, workers_finished;
+    uint64_t boot_deadline;
+    int stopping, worker_failed, worker_frontier, verifying_thread;
+    int verifying_once, booting_eboot;
+};
 
 static const int gpr[] = {
     UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
@@ -61,6 +111,9 @@ typedef enum {
     RW_INIT, RW_DESTROY, RW_READ, RW_WRITE, RW_TRY_READ, RW_TRY_WRITE, RW_UNLOCK, RW_TIMED_READ, RW_TIMED_WRITE,
     SEMA_CREATE, SEMA_WAIT, SEMA_SIGNAL, SEMA_POLL, SEMA_CANCEL, SEMA_DELETE,
     GETTIMEOFDAY, SYSMODULE, CONTENT_INIT, CONTENT_PARAM, PTHREAD_ONCE,
+    THREAD_CREATE, THREAD_JOIN, THREAD_DETACH, THREAD_YIELD, THREAD_EXIT,
+    THREAD_AFFINITY_SET, THREAD_AFFINITY_GET, THREAD_PRIO_SET, THREAD_PRIO_GET,
+    COND_WAIT, COND_TIMED_WAIT,
     STACK_CANARY, NEED_LIBC,
 } Import;
 
@@ -101,6 +154,15 @@ static Import import_kind(const char *name) {
         {"eR2bZFAAU0Q#M#N", SYSMODULE},
         {"R9lA82OraNs#c#d", CONTENT_INIT}, {"99b82IKXpH4#c#d", CONTENT_PARAM},
         {"14bOACANTBo#p#J", PTHREAD_ONCE},
+        {"6UgtwV+0zb4#p#J", THREAD_CREATE}, {"onNY9Byn-W8#p#J", THREAD_JOIN},
+        {"4qGrR6eoP9Y#p#J", THREAD_DETACH}, {"T72hz6ffq08#p#J", THREAD_YIELD},
+        {"3kg7rT0NQIs#p#J", THREAD_EXIT},
+        {"bt3CTBKmGyI#p#J", THREAD_AFFINITY_SET}, {"rcrVFJsQWRY#p#J", THREAD_AFFINITY_GET},
+        {"W0Hpm2X0uPE#p#J", THREAD_PRIO_SET}, {"1tKyG7RlMJo#p#J", THREAD_PRIO_GET},
+        {"WKAXJ4XBPQ4#p#J", COND_WAIT}, {"BmMjYxmew1w#p#J", COND_TIMED_WAIT},
+        {"Op8TBGY5KHg#I#J", COND_WAIT}, {"27bAgiJmOh0#I#J", COND_TIMED_WAIT},
+        {"OxhIB8LB-PQ#I#J", THREAD_CREATE}, {"Jmi+9w9u0E4#I#J", THREAD_CREATE},
+        {"h9CcP3J0oVM#I#J", THREAD_JOIN}, {"FJrT5LuUBAU#I#J", THREAD_EXIT},
     };
     for (size_t i = 0; i < sizeof imports / sizeof *imports; ++i)
         if (!strcmp(name, imports[i].name)) return imports[i].kind;
@@ -137,6 +199,16 @@ static unsigned char *span(const Startup *s, uint64_t address, uint64_t size, ui
         if ((r->permissions & permission) == permission && inside(r->guest_base, r->byte_size, address, size))
             return r->bytes + (address - r->guest_base);
     }
+    if (!(permission & 4)) {
+        for (size_t i = 0; i < MAX_WORKERS; ++i) {
+            const Worker *worker = s->workers[i];
+            if (!worker) continue;
+            for (size_t j = 0; j < worker->mapping_count; ++j) {
+                const ThreadMapping *m = &worker->mappings[j];
+                if (inside(m->base, m->size, address, size)) return m->bytes + (address - m->base);
+            }
+        }
+    }
     return bb_aot_memory_span(address, size, permission);
 }
 
@@ -172,7 +244,7 @@ static uint64_t save_handle(Startup *s, void *ptr, HandleKind kind) {
         if (s->handle_count == s->handle_capacity) {
             if (s->handle_capacity == MAX_HANDLES) {
                 fputs("Guest handle registry is full\n", stderr);
-                s->invalid_import = 1;
+                s->active->invalid_import = 1;
                 return 0;
             }
             const size_t capacity = s->handle_capacity ? s->handle_capacity * 2 : 128;
@@ -204,6 +276,10 @@ static HostHandle *handle(Startup *s, uint64_t token, HandleKind kind) {
 #define ORBIS_EINVAL UINT32_C(0x80020016)
 #define ORBIS_ENOMEM UINT32_C(0x8002000c)
 #define ORBIS_EBUSY UINT32_C(0x80020010)
+#define ORBIS_ESRCH UINT32_C(0x80020003)
+#define ORBIS_EDEADLK UINT32_C(0x8002000b)
+#define ORBIS_EAGAIN UINT32_C(0x80020023)
+#define ORBIS_ETIMEDOUT UINT32_C(0x8002003c)
 
 static int copy_guest_string(const Startup *s, uint64_t address, char *out, size_t size) {
     if (!address || address > UINT64_MAX - size) return 0;
@@ -242,17 +318,10 @@ static uint32_t dispatch_sema(Startup *s, Import op, const char *name, const uin
     if (op == SEMA_WAIT) {
         unsigned char *slot = a[2] ? span(s, a[2], sizeof(uint32_t), 3) : NULL;
         if (a[2] && !slot) return ORBIS_EINVAL;
-        const uintptr_t poll = runtime_sema_resolve("12wOHk8ywb0");
-        const uint32_t result = (uint32_t)((int32_t (ABI *)(uint32_t, int32_t))poll)((uint32_t)a[0], (int32_t)a[1]);
-        if (result != ORBIS_EBUSY) return result;
         uint32_t timeout = 0;
         if (slot) memcpy(&timeout, slot, sizeof timeout);
-        if (slot && !timeout)
-            return (uint32_t)((int32_t (ABI *)(uint32_t, int32_t, uint32_t *))fn)
-                ((uint32_t)a[0], (int32_t)a[1], &timeout);
-        fprintf(stderr, "Guest semaphore %u needs a runnable guest thread\n", (uint32_t)a[0]);
-        s->invalid_import = 1;
-        return result;
+        return (uint32_t)((int32_t (ABI *)(uint32_t, int32_t, uint32_t *))fn)
+            ((uint32_t)a[0], (int32_t)a[1], &timeout);
     }
     return (uint32_t)((int32_t (ABI *)(uint32_t, int32_t))fn)((uint32_t)a[0], (int32_t)a[1]);
 }
@@ -302,18 +371,18 @@ static uint32_t start_once(Startup *s, uint64_t address, uint64_t routine) {
     uint32_t state;
     memcpy(&state, control, sizeof state);
     if (state == 1) return 0;
-    if (state != 0 || s->once_depth == MAX_ONCE_DEPTH) return ORBIS_EINVAL;
+    if (state != 0 || s->active->once_depth == MAX_ONCE_DEPTH) return ORBIS_EINVAL;
 
     const uint64_t sp = read_reg(s->engine, UC_X86_REG_RSP);
-    if (sp < 16 || sp % 16 != 8 || !inside(BB_AOT_STACK_BASE, STACK_SIZE, sp - 16, 24))
+    if (sp < 16 || sp % 16 != 8 || !inside(s->active->stack_base, s->active->stack_size, sp - 16, 24))
         return ORBIS_EINVAL;
     unsigned char *saved = span(s, sp - 16, 8, 2);
     if (!saved) return ORBIS_EINVAL;
     store64(saved, GUEST_ONCE_RETURN);
     state = 2;
     memcpy(control, &state, sizeof state);
-    s->once_frames[s->once_depth++] = (OnceFrame){address, sp};
-    s->callback_entry = routine;
+    s->active->once_frames[s->active->once_depth++] = (OnceFrame){address, sp};
+    s->active->callback_entry = routine;
     write_reg(s->engine, UC_X86_REG_RSP, sp - 16);
     return 0;
 }
@@ -321,16 +390,16 @@ static uint32_t start_once(Startup *s, uint64_t address, uint64_t routine) {
 static void on_once_return(uc_engine *u, uint64_t address, uint32_t size, void *context) {
     (void)address; (void)size;
     Startup *s = context;
-    const OnceFrame frame = s->once_depth ? s->once_frames[s->once_depth - 1] : (OnceFrame){0};
-    unsigned char *control = s->once_depth ? span(s, frame.control, sizeof(uint32_t), 3) : NULL;
+    const OnceFrame frame = s->active->once_depth ? s->active->once_frames[s->active->once_depth - 1] : (OnceFrame){0};
+    unsigned char *control = s->active->once_depth ? span(s, frame.control, sizeof(uint32_t), 3) : NULL;
     if (!control || read_reg(u, UC_X86_REG_RSP) != frame.caller_sp - 8) {
-        s->invalid_import = 1;
+        s->active->invalid_import = 1;
         uc_emu_stop(u);
         return;
     }
     const uint32_t complete = 1;
     memcpy(control, &complete, sizeof complete);
-    --s->once_depth;
+    --s->active->once_depth;
     write_reg(u, UC_X86_REG_RSP, frame.caller_sp);
     write_reg(u, UC_X86_REG_RAX, 0);
 }
@@ -376,7 +445,7 @@ static uint64_t dispatch(Startup *s, Import op, const char *name, uint64_t a, ui
     if (op == PROC_PARAM) return AOT_BASE + s->boot->procparam;
     if (op == PTHREAD_ONCE) return start_once(s, a, b);
     if (op == HEAP_API) {
-        if (!span(s, a, 8, 1)) { s->invalid_import = 1; return 0; }
+        if (!span(s, a, 8, 1)) { s->active->invalid_import = 1; return 0; }
         s->heap_api = a;
         return 0;
     }
@@ -387,23 +456,54 @@ static uint64_t dispatch(Startup *s, Import op, const char *name, uint64_t a, ui
         return 0;
     }
     if (op == LIBC_EXIT) {
-        s->exit_requested = 1;
-        s->exit_code = (uint32_t)a;
+        s->active->exit_requested = 1;
+        s->active->exit_code = (uint32_t)a;
         return 0;
     }
     if (op == TLS_ADDR) {
         const unsigned char *index = span(s, a, 16, 1);
         if (index) {
+            const uint64_t id = load64(index), offset = load64(index + 8);
+            if (id == 1 && offset < s->boot->main_tls[2])
+                return s->active->tls_base + TLS_STRIDE + offset;
             for (uint64_t i = 0; i < s->boot->module_count; ++i) {
                 const BbBootModule *m = &s->boot->modules[i];
-                if (m->tls_module && m->tls_module == load64(index) && load64(index + 8) < m->tls_memsz)
-                    return UINT64_C(0x670000000) + m->tls_module * 0x200000 + load64(index + 8);
+                if (m->tls_module && m->tls_module == id && offset < m->tls_memsz)
+                    return s->active->tls_base + id * TLS_STRIDE + offset;
             }
         }
-        s->invalid_import = 1;
+        s->active->invalid_import = 1;
         return 0;
     }
+    if (op >= THREAD_AFFINITY_SET && op <= THREAD_PRIO_GET) {
+        const int affinity = op == THREAD_AFFINITY_SET || op == THREAD_AFFINITY_GET;
+        const int read = op == THREAD_AFFINITY_GET || op == THREAD_PRIO_GET;
+        unsigned char *out = read ? span(s, b, affinity ? 8 : 4, 2) : NULL;
+        if (read && !out) return ORBIS_EINVAL;
+        HostHandle *h = handle(s, a, WORKER_THREAD);
+        if (h) {
+            Worker *w = h->pointer;
+            if (affinity && read) store64(out, w->options.affinity);
+            if (affinity && !read) w->options.affinity = b;
+            if (!affinity && read) memcpy(out, &w->options.priority, sizeof w->options.priority);
+            if (!affinity && !read) w->options.priority = (int)b;
+            return 0;
+        }
+        h = handle(s, a, MAIN_THREAD);
+        if (!h) return ORBIS_ESRCH;
+        uintptr_t fn = runtime_thread_resolve(name);
+        if (!read) return affinity ? ((int32_t (ABI *)(void *, uint64_t))fn)(h->pointer, b)
+                                    : ((int32_t (ABI *)(void *, int))fn)(h->pointer, (int)b);
+        uint64_t mask;
+        int priority;
+        const uint32_t status = affinity ? ((int32_t (ABI *)(void *, uint64_t *))fn)(h->pointer, &mask)
+                                         : ((int32_t (ABI *)(void *, int *))fn)(h->pointer, &priority);
+        if (!status && affinity) store64(out, mask);
+        if (!status && !affinity) memcpy(out, &priority, sizeof priority);
+        return status;
+    }
     if (op == SELF) {
+        if (s->active->worker) return s->active->worker->token;
         void *(ABI *self)(void) = (void *)runtime_thread_resolve(name);
         return save_handle(s, self(), MAIN_THREAD);
     }
@@ -411,7 +511,7 @@ static uint64_t dispatch(Startup *s, Import op, const char *name, uint64_t a, ui
     unsigned char *slot = span(s, op == ATTR_GET ? b : a, 8, 3);
     if (!slot) return ORBIS_EINVAL;
     uintptr_t fn = op >= ATTR_INIT ? runtime_thread_resolve(name) : runtime_mutex_resolve(name);
-    if (!fn) { s->invalid_import = 1; return 0; }
+    if (!fn) { s->active->invalid_import = 1; return 0; }
 
     void *created = NULL;
     HandleKind kind = MUTEX;
@@ -458,6 +558,15 @@ static uint64_t dispatch(Startup *s, Import op, const char *name, uint64_t a, ui
         HostHandle *h = handle(s, token, COND);
         if (!h && token > 1) return ORBIS_EINVAL;
         GuestCond *cond = h ? h->pointer : (GuestCond *)(uintptr_t)token;
+        if (h) {
+            for (CondWaiter *w = s->cond_waiters; w; w = w->next) {
+                if (w->token != token) continue;
+                if (op == COND_DESTROY) return ORBIS_EBUSY;
+                if (w->signaled) continue;
+                w->signaled = 1;
+                if (op == COND_SIGNAL) break;
+            }
+        }
         status = (uint32_t)((int32_t (ABI *)(GuestCond **))fn)(&cond);
         if (op == COND_DESTROY) {
             if (!status && h) {
@@ -534,7 +643,7 @@ static uint64_t dispatch(Startup *s, Import op, const char *name, uint64_t a, ui
         return status;
     }
     default:
-        s->invalid_import = 1;
+        s->active->invalid_import = 1;
         return 0;
     }
     if (!status) {
@@ -551,7 +660,7 @@ static void on_import(uc_engine *u, uint64_t address, uint32_t size, void *conte
     const uint64_t delta = address - BB_AOT_IMPORT_BASE;
     const uint64_t idx = delta / BB_AOT_IMPORT_STRIDE;
     if (delta % BB_AOT_IMPORT_STRIDE || idx >= s->boot->import_count) {
-        s->invalid_import = 1;
+        s->active->invalid_import = 1;
         uc_emu_stop(u);
         return;
     }
@@ -561,6 +670,18 @@ static void on_import(uc_engine *u, uint64_t address, uint32_t size, void *conte
         read_reg(u, UC_X86_REG_R8), read_reg(u, UC_X86_REG_R9)};
     const BbMemoryImport mem = bb_aot_memory_import(name);
     const Import op = import_kind(name);
+    const unsigned char *once_control = op == PTHREAD_ONCE ? span(s, args[0], sizeof(uint32_t), 1) : NULL;
+    uint32_t once_state = 0;
+    if (once_control) memcpy(&once_state, once_control, sizeof once_state);
+    if ((op == PTHREAD_ONCE && once_state == 2) ||
+        (op >= THREAD_CREATE && op <= THREAD_EXIT) || op == SEMA_WAIT ||
+        op == COND_WAIT || op == COND_TIMED_WAIT || op == MUTEX_LOCK || op == RW_READ || op == RW_WRITE ||
+        op == RW_TIMED_READ || op == RW_TIMED_WRITE) {
+        s->active->pending_import = idx + 1;
+        memcpy(s->active->args, args, sizeof args);
+        uc_emu_stop(u);
+        return;
+    }
     const int posix_sync = op >= MUTEX_INIT && op <= COND_BROADCAST && strstr(name, "#I#J");
     const char *native_name = name;
     if (posix_sync && op == MUTEX_INIT) native_name = "cmo1RIYva9o";
@@ -569,8 +690,8 @@ static void on_import(uc_engine *u, uint64_t address, uint32_t size, void *conte
         : op >= SEMA_CREATE && op <= SEMA_DELETE ? dispatch_sema(s, op, name, args)
         : dispatch(s, op, native_name, args[0], args[1], args[2]);
     if (posix_sync) value &= UINT16_MAX;
-    if (bb_aot_memory_failed()) s->invalid_import = 1;
-    if (s->invalid_import || s->exit_requested || s->callback_entry) uc_emu_stop(u);
+    if (bb_aot_memory_failed()) s->active->invalid_import = 1;
+    if (s->active->invalid_import || s->active->exit_requested || s->active->callback_entry) uc_emu_stop(u);
     else write_reg(u, UC_X86_REG_RAX, value);
 }
 
@@ -582,7 +703,7 @@ static void on_translated_leaf(uc_engine *u, uint64_t address, uint32_t size, vo
     unsigned char *ret = span(s, sp, 8, 1);
     if (ret && load64(ret) == AOT_RETURN &&
         inside(BB_AOT_STACK_BASE, STACK_SIZE, sp, 8)) {
-        s->pending_aot = 1;
+        s->active->pending_aot = 1;
         uc_emu_stop(u);
     }
 }
@@ -665,7 +786,7 @@ static int resume_avx(Startup *s, uint64_t rip) {
 static void on_avx(uc_engine *u, uint64_t address, uint32_t size, void *context) {
     (void)address; (void)size;
     Startup *s = context;
-    s->pending_avx = 1;
+    s->active->pending_avx = 1;
     uc_emu_stop(u);
 }
 
@@ -673,8 +794,8 @@ static bool on_invalid_memory(uc_engine *u, uc_mem_type type, uint64_t address, 
                               int64_t value, void *context) {
     (void)u; (void)type; (void)value;
     Startup *s = context;
-    s->fault_address = address;
-    s->fault_size = size;
+    s->active->fault_address = address;
+    s->active->fault_size = size;
     return false;
 }
 
@@ -733,50 +854,454 @@ static int map_guest(Startup *s) {
            !uc_mem_write(u, AOT_BASE + AOT_AVX_PROBE, aot_avx_probe, sizeof aot_avx_probe);
 }
 
+static uc_err execute_guest(Startup *s, uint64_t pc, uint64_t end);
+static void report_stop(const Startup *s, const char *phase, uc_err error);
+
+/* Only the host thread holding the gate may touch Unicorn or guest mappings. */
+static int pause_engine(Startup *s, Execution *exec) {
+    if (uc_context_save(s->engine, exec->cpu)) return 0;
+    s->active = NULL;
+    pthread_mutex_unlock(&s->gate);
+    return 1;
+}
+
+static int resume_engine(Startup *s, Execution *exec) {
+    pthread_mutex_lock(&s->gate);
+    s->active = exec;
+    return !uc_context_restore(s->engine, exec->cpu);
+}
+
+static int schedule_workers(Startup *s) {
+    Execution *exec = s->active;
+    if (!pause_engine(s, exec)) return 0;
+    const struct timespec delay = {.tv_nsec = 1000000};
+    nanosleep(&delay, NULL);
+    return resume_engine(s, exec);
+}
+
+static int map_thread_memory(Worker *w, uint64_t base, uint64_t size,
+                             const unsigned char *image, uint64_t filesz) {
+    if (!size || w->mapping_count == sizeof w->mappings / sizeof *w->mappings) return 0;
+    unsigned char *bytes = calloc(1, size);
+    if (!bytes) return 0;
+    if (uc_mem_map_ptr(w->startup->engine, base, size, UC_PROT_READ | UC_PROT_WRITE, bytes)) {
+        free(bytes);
+        return 0;
+    }
+    if (filesz) memcpy(bytes, image, filesz);
+    w->mappings[w->mapping_count++] = (ThreadMapping){bytes, base, size};
+    return 1;
+}
+
+static void release_worker_cpu(Worker *w) {
+    for (size_t j = 0; j < w->mapping_count; ++j) {
+        const ThreadMapping *m = &w->mappings[j];
+        uc_mem_unmap(w->startup->engine, m->base, m->size);
+        free(m->bytes);
+    }
+    w->mapping_count = 0;
+    if (w->exec.cpu) uc_context_free(w->exec.cpu);
+    w->exec.cpu = NULL;
+}
+
+static void dispose_worker(Worker *w) {
+    release_worker_cpu(w);
+    free(w);
+}
+
+static int init_worker(Worker *w, size_t index, uint64_t stack, uint64_t guard) {
+    Startup *s = w->startup;
+    Execution *exec = &w->exec;
+    exec->worker = w;
+    const uint64_t base = THREAD_BASE + index * THREAD_STRIDE;
+    exec->tls_base = base + THREAD_TLS_OFFSET;
+    exec->stack_size = round_guest_page(stack);
+    exec->stack_base = base + round_guest_page(guard);
+    if (!map_thread_memory(w, exec->stack_base, exec->stack_size, NULL, 0)) return 0;
+
+    /* Use the original TLS templates, not another thread's live TLS. */
+    const BbBootImage *boot = s->boot;
+    const uint64_t tls = exec->tls_base + TLS_STRIDE;
+    const uint64_t tcb_offset = s->regions->thread_pointer - (TLS_BASE + TLS_STRIDE);
+    if (!map_thread_memory(w, tls, round_guest_page(tcb_offset + 256),
+                           boot->image + boot->main_tls[0], boot->main_tls[1])) return 0;
+    w->thread_pointer = tls + tcb_offset;
+    store64(w->mappings[1].bytes + tcb_offset, w->thread_pointer);
+    for (uint64_t i = 0; i < boot->module_count; ++i) {
+        const BbBootModule *m = &boot->modules[i];
+        if (!m->tls_module || !m->tls_memsz) continue;
+        if (!map_thread_memory(w, exec->tls_base + m->tls_module * TLS_STRIDE,
+                               round_guest_page(m->tls_memsz), boot->image + m->tls_address,
+                               m->tls_filesz)) return 0;
+    }
+
+    const uint64_t sp = exec->stack_base + exec->stack_size - 8;
+    store64(w->mappings[0].bytes + exec->stack_size - 8, AOT_RETURN);
+    if (uc_context_save(s->engine, s->active->cpu)) return 0;
+    uc_err error = uc_context_restore(s->engine, s->initial_cpu);
+    if (!error) error = uc_context_alloc(s->engine, &exec->cpu);
+    if (!error) {
+        write_reg(s->engine, UC_X86_REG_RSP, sp);
+        write_reg(s->engine, UC_X86_REG_RDI, w->argument);
+        write_reg(s->engine, UC_X86_REG_FS_BASE, w->thread_pointer);
+        write_reg(s->engine, UC_X86_REG_GS_BASE, w->thread_pointer);
+        error = uc_context_save(s->engine, exec->cpu);
+    }
+    const uc_err restore = uc_context_restore(s->engine, s->active->cpu);
+    return !error && !restore;
+}
+
+static void *run_worker(void *arg) {
+    Worker *w = arg;
+    Startup *s = w->startup;
+    pthread_mutex_lock(&s->gate);
+    s->active = &w->exec;
+    if (!s->stopping && !s->worker_failed) {
+        uc_err error = uc_context_restore(s->engine, w->exec.cpu);
+        if (!error) {
+            printf("ARM64 guest worker '%s' entered\n", w->name);
+            error = execute_guest(s, w->entry, AOT_RETURN);
+        }
+        const uint64_t ip = read_reg(s->engine, UC_X86_REG_RIP);
+        const uint64_t sp = read_reg(s->engine, UC_X86_REG_RSP);
+        if (!error && !w->exec.invalid_import &&
+            (w->exec.explicit_thread_exit || (ip == AOT_RETURN && sp == w->exec.stack_base + w->exec.stack_size))) {
+            if (!w->exec.explicit_thread_exit) w->exec.thread_result = read_reg(s->engine, UC_X86_REG_RAX);
+            ++s->workers_finished;
+        } else if (!s->stopping && !s->worker_failed) {
+            fprintf(stderr, "Guest worker %s did not return\n", w->name);
+            report_stop(s, "Guest worker", error);
+            s->worker_frontier = error == UC_ERR_FETCH_UNMAPPED &&
+                inside(BB_AOT_IMPORT_BASE, s->boot->import_count * BB_AOT_IMPORT_STRIDE, ip, 1);
+            s->worker_failed = 1;
+            runtime_sema_stop_waits();
+        }
+    }
+    while (w->exec.once_depth) {
+        const OnceFrame frame = w->exec.once_frames[--w->exec.once_depth];
+        unsigned char *slot = span(s, frame.control, sizeof(uint32_t), 2);
+        if (slot) memset(slot, 0, sizeof(uint32_t));
+    }
+    w->finished = 1;
+    --s->running_workers;
+    if (w->detached) release_worker_cpu(w);
+    s->active = NULL;
+    pthread_mutex_unlock(&s->gate);
+    return NULL;
+}
+
+static uint32_t create_worker(Startup *s, const char *name, const uint64_t args[6]) {
+    const uint64_t entry = args[2];
+    unsigned char *out = span(s, args[0], 8, 2);
+    char label[32] = "guest";
+    if (!out || (!executable(s, entry) && !(s->verifying_thread && entry == GUEST_THREAD_FIXTURE)) ||
+        (args[4] && !runtime_nid_is(name, "OxhIB8LB-PQ") && !copy_guest_string(s, args[4], label, sizeof label)))
+        return ORBIS_EINVAL;
+
+    const unsigned char *slot = args[1] ? span(s, args[1], 8, 1) : NULL;
+    HostHandle *h = slot ? handle(s, load64(slot), THREAD_ATTR) : NULL;
+    BbThreadOptions options;
+    if ((args[1] && !h) || runtime_thread_options(h ? h->pointer : NULL, &options)) return ORBIS_EINVAL;
+    if (!options.stack || options.stack > THREAD_TLS_OFFSET || options.guard > THREAD_TLS_OFFSET ||
+        round_guest_page(options.stack) + round_guest_page(options.guard) > THREAD_TLS_OFFSET)
+        return ORBIS_EINVAL;
+
+    size_t index = 0;
+    while (index < MAX_WORKERS && s->workers[index]) ++index;
+    if (index == MAX_WORKERS) return ORBIS_EAGAIN;
+    Worker *w = calloc(1, sizeof *w);
+    if (!w) return ORBIS_ENOMEM;
+    w->startup = s;
+    w->entry = entry;
+    w->argument = args[3];
+    w->options = options;
+    w->detached = options.detached;
+    memcpy(w->name, label, sizeof label);
+    if (!init_worker(w, index, options.stack, options.guard)) {
+        dispose_worker(w);
+        return ORBIS_ENOMEM;
+    }
+    w->token = save_handle(s, w, WORKER_THREAD);
+    if (!w->token || pthread_create(&w->host, NULL, run_worker, w)) {
+        if (w->token) handle(s, w->token, WORKER_THREAD)->pointer = NULL;
+        dispose_worker(w);
+        return ORBIS_EAGAIN;
+    }
+    s->workers[index] = w;
+    ++s->running_workers;
+    ++s->workers_started;
+    store64(out, w->token);
+    printf("ARM64 guest worker '%s' created at %#" PRIx64 " (stack=%" PRIu64 ")\n",
+           w->name, w->entry, w->exec.stack_size);
+    return 0;
+}
+
+static void reap_worker(Startup *s, Worker *w) {
+    pthread_join(w->host, NULL); /* It already released the gate on its way out. */
+    release_worker_cpu(w);
+    handle(s, w->token, WORKER_THREAD)->pointer = NULL;
+    for (size_t i = 0; i < MAX_WORKERS; ++i) {
+        if (s->workers[i] == w) {
+            s->workers[i] = NULL;
+            break;
+        }
+    }
+    free(w);
+}
+
+static uint32_t wait_semaphore(Startup *s, const char *name, const uint64_t args[6], uint64_t deadline) {
+    const uint32_t immediate = dispatch_sema(s, SEMA_WAIT, name, args);
+    if (immediate != ORBIS_ETIMEDOUT) return immediate;
+    uint32_t timeout = UINT32_MAX;
+    if (args[2]) memcpy(&timeout, span(s, args[2], sizeof timeout, 3), sizeof timeout);
+    if (!timeout) return immediate;
+    const uint64_t now = runtime_wait_clock();
+    if (now >= deadline) return immediate;
+    const uint64_t available = (deadline - now) / 1000;
+    const uint32_t bounded = timeout > available ? (uint32_t)available : timeout;
+    uint32_t remaining = bounded;
+    Execution *exec = s->active;
+    if (!pause_engine(s, exec)) return ORBIS_EINVAL;
+    int32_t (ABI *fn)(uint32_t, int32_t, uint32_t *) = (void *)runtime_sema_resolve(name);
+    const uint32_t result = (uint32_t)fn((uint32_t)args[0], (int32_t)args[1], &remaining);
+    if (!resume_engine(s, exec)) return ORBIS_EINVAL;
+    if (args[2]) {
+        unsigned char *slot = span(s, args[2], sizeof timeout, 2);
+        if (!slot) return ORBIS_EINVAL;
+        remaining = result ? 0 : timeout - (bounded - remaining);
+        memcpy(slot, &remaining, sizeof remaining);
+    }
+    return result;
+}
+
+static int guest_time_expired(const GuestTime *deadline) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    return now.tv_sec > deadline->seconds ||
+           (now.tv_sec == deadline->seconds && now.tv_nsec >= deadline->nanoseconds);
+}
+
+static uint32_t wait_lock(Startup *s, Import op, uint64_t address, const GuestTime *end, uint64_t deadline) {
+    Execution *exec = s->active;
+    for (;;) {
+        uint32_t result;
+        if (op == MUTEX_LOCK) result = (uint32_t)dispatch(s, MUTEX_TRYLOCK, "upoVrzMHFeE", address, 0, 0);
+        else if (op == RW_READ || op == RW_TIMED_READ)
+            result = dispatch_rwlock(s, RW_TRY_READ, "XD3mDeybCnk", address, 0);
+        else result = dispatch_rwlock(s, RW_TRY_WRITE, "bIHoZCTomsI", address, 0);
+        if (result != ORBIS_EBUSY) return result;
+        if (end && guest_time_expired(end)) return ORBIS_ETIMEDOUT;
+        if (runtime_wait_clock() >= deadline || s->worker_failed || s->stopping || !schedule_workers(s)) {
+            exec->invalid_import = 1;
+            return ORBIS_ETIMEDOUT;
+        }
+    }
+}
+
+static uint32_t wait_condition(Startup *s, const char *name, Import op, const uint64_t a[6], uint64_t deadline) {
+    Execution *exec = s->active;
+    const int posix = strstr(name, "#I#J") != NULL;
+    GuestTime absolute;
+    uint64_t relative = 0;
+    if (op == COND_TIMED_WAIT && posix) {
+        const unsigned char *slot = span(s, a[2], sizeof absolute, 1);
+        if (!slot) return ORBIS_EINVAL;
+        memcpy(&absolute, slot, sizeof absolute);
+        if (absolute.nanoseconds < 0 || absolute.nanoseconds >= 1000000000) return ORBIS_EINVAL;
+    } else if (op == COND_TIMED_WAIT) {
+        relative = runtime_wait_clock() + (uint64_t)(uint32_t)a[2] * 1000;
+    }
+
+    unsigned char *slot = span(s, a[0], 8, 3);
+    if (!slot) return ORBIS_EINVAL;
+    if (load64(slot) <= 1) {
+        const uint64_t result = dispatch(s, COND_INIT, "2Tb92quprl0", a[0], 0, 0);
+        if (result) return (uint32_t)result;
+    }
+    const uint64_t token = load64(slot);
+    if (!handle(s, token, COND)) return ORBIS_EINVAL;
+    uint32_t result = (uint32_t)dispatch(s, MUTEX_UNLOCK, "tn3VlD0hG60", a[1], 0, 0);
+    if (result) return result;
+
+    /* The gate covers mutex release, waiter registration, and guest signals. */
+    CondWaiter waiter = {.token = token};
+    CondWaiter **tail = &s->cond_waiters;
+    while (*tail) tail = &(*tail)->next;
+    *tail = &waiter;
+    while (!waiter.signaled) {
+        const uint64_t now = runtime_wait_clock();
+        if (op == COND_TIMED_WAIT && (posix ? guest_time_expired(&absolute) : now >= relative)) {
+            result = ORBIS_ETIMEDOUT;
+            break;
+        }
+        if (now >= deadline || s->worker_failed || s->stopping || !schedule_workers(s)) {
+            exec->invalid_import = 1;
+            result = ORBIS_ETIMEDOUT;
+            break;
+        }
+    }
+    CondWaiter **link = &s->cond_waiters;
+    while (*link != &waiter) link = &(*link)->next;
+    *link = waiter.next;
+    if (exec->invalid_import) return result;
+    const uint32_t lock_result = wait_lock(s, MUTEX_LOCK, a[1], NULL, deadline);
+    return lock_result ? lock_result : result;
+}
+
+static uint32_t run_pending_import(Startup *s, uint64_t deadline) {
+    Execution *exec = s->active;
+    const char *name = s->boot->names[exec->pending_import - 1];
+    const uint64_t *a = exec->args;
+    const Import op = import_kind(name);
+    exec->pending_import = 0;
+    uint32_t result = ORBIS_EINVAL;
+    if (op == PTHREAD_ONCE) {
+        for (size_t i = 0; i < exec->once_depth; ++i)
+            if (exec->once_frames[i].control == a[0]) return ORBIS_EDEADLK;
+        while (!s->worker_failed && !s->stopping && runtime_wait_clock() < deadline) {
+            const unsigned char *slot = span(s, a[0], sizeof(uint32_t), 1);
+            if (!slot) return ORBIS_EINVAL;
+            uint32_t state;
+            memcpy(&state, slot, sizeof state);
+            if (state != 2) return start_once(s, a[0], a[1]);
+            if (!schedule_workers(s)) break;
+        }
+        exec->invalid_import = 1;
+    } else if (op == THREAD_CREATE) {
+        for (size_t i = 0; i < MAX_WORKERS; ++i) {
+            Worker *w = s->workers[i];
+            if (w && w->detached && w->finished) reap_worker(s, w);
+        }
+        result = create_worker(s, name, a);
+        if (!result && !schedule_workers(s)) exec->invalid_import = 1;
+    } else if (op == THREAD_JOIN || op == THREAD_DETACH) {
+        HostHandle *h = handle(s, a[0], WORKER_THREAD);
+        Worker *w = h ? h->pointer : NULL;
+        if (!w) result = ORBIS_ESRCH;
+        else if (w->detached || w->joining) result = ORBIS_EINVAL;
+        else if (op == THREAD_DETACH) {
+            w->detached = 1;
+            if (w->finished) reap_worker(s, w);
+            result = 0;
+        } else if (w == exec->worker) {
+            result = ORBIS_EDEADLK;
+        } else if (!a[1] || span(s, a[1], 8, 2)) {
+            w->joining = 1;
+            while (!w->finished && !s->worker_failed && !s->stopping &&
+                   runtime_wait_clock() < deadline && schedule_workers(s)) {}
+            unsigned char *out = a[1] ? span(s, a[1], 8, 2) : NULL;
+            if (!w->finished || s->worker_failed || s->stopping) {
+                w->joining = 0;
+                exec->invalid_import = 1;
+            } else {
+                if (out) store64(out, w->exec.thread_result);
+                result = a[1] && !out ? ORBIS_EINVAL : 0;
+                reap_worker(s, w);
+            }
+        }
+    } else if (op == THREAD_EXIT) {
+        exec->explicit_thread_exit = 1;
+        exec->thread_result = a[0];
+    } else if (op == THREAD_YIELD) {
+        result = 0;
+        if (!schedule_workers(s)) exec->invalid_import = 1;
+    } else if (op == SEMA_WAIT) {
+        result = wait_semaphore(s, name, a, deadline);
+    } else if (op == COND_WAIT || op == COND_TIMED_WAIT) {
+        result = wait_condition(s, name, op, a, deadline);
+    } else {
+        /* A blocking host lock must never pin the shared engine. */
+        const int timed = (op == RW_TIMED_READ || op == RW_TIMED_WRITE) && a[1];
+        GuestTime end;
+        if (timed) {
+            const unsigned char *slot = span(s, a[1], sizeof end, 1);
+            if (!slot) return ORBIS_EINVAL;
+            memcpy(&end, slot, sizeof end);
+            if (end.nanoseconds < 0 || end.nanoseconds >= 1000000000) return ORBIS_EINVAL;
+        }
+        result = wait_lock(s, op, a[0], timed ? &end : NULL, deadline);
+    }
+    return result;
+}
+
 static uc_err execute_guest(Startup *s, uint64_t pc, uint64_t end) {
-    s->pending_aot = 0;
-    s->fault_size = 0;
-    const uint64_t deadline = runtime_wait_clock() +
-        (s->booting_eboot ? UINT64_C(25000000000) : UINT64_C(5000000000));
+    s->active->pending_aot = 0;
+    s->active->fault_size = 0;
+    Execution *exec = s->active;
+    const uint64_t deadline = s->booting_eboot ? s->boot_deadline
+        : runtime_wait_clock() + UINT64_C(5000000000);
     const size_t instruction_budget = s->booting_eboot ? 500000000 : 3000000;
-    const size_t initial_avx = s->avx_calls;
+    unsigned avx_handoffs = 0;
+    size_t remaining = instruction_budget;
     for (;;) {
         const uint64_t now = runtime_wait_clock();
-        if (now >= deadline) return UC_ERR_RESOURCE;
-        s->pending_avx = 0;
+        if (s->stopping || s->worker_failed || now >= deadline || !remaining) return UC_ERR_RESOURCE;
+        exec->pending_avx = 0;
         if (pc == end) return UC_ERR_OK;
-        const uc_err error = uc_emu_start(s->engine, pc, end, (deadline - now) / 1000 + 1, instruction_budget);
-        if (!error && s->callback_entry) {
-            pc = s->callback_entry;
-            s->callback_entry = 0;
+        const size_t quantum = 100000;
+        const size_t count = s->running_workers && remaining > quantum ? quantum : remaining;
+        const uc_err error = uc_emu_start(s->engine, pc, end, (deadline - now) / 1000 + 1, count);
+        if (!error && exec->pending_import) {
+            const char *name = s->boot->names[exec->pending_import - 1];
+            uint32_t value = run_pending_import(s, deadline);
+            if (strstr(name, "#I#J")) value &= UINT16_MAX;
+            if (s->worker_failed || s->stopping) return UC_ERR_RESOURCE;
+            if (exec->explicit_thread_exit || exec->invalid_import) return UC_ERR_OK;
+            if (exec->callback_entry) {
+                pc = exec->callback_entry;
+                exec->callback_entry = 0;
+                continue;
+            }
+            const uint64_t sp = read_reg(s->engine, UC_X86_REG_RSP);
+            const unsigned char *ret = span(s, sp, 8, 1);
+            if (!ret) return UC_ERR_READ_UNMAPPED;
+            pc = load64(ret);
+            write_reg(s->engine, UC_X86_REG_RSP, sp + 8);
+            write_reg(s->engine, UC_X86_REG_RAX, value);
+            write_reg(s->engine, UC_X86_REG_RIP, pc);
             continue;
         }
-        if (!error && s->pending_aot) return resume_translated_leaf(s);
-        if (!s->pending_avx && error != UC_ERR_INSN_INVALID) {
-            if (!error && !s->exit_requested && !s->invalid_import &&
+        if (!error && s->active->callback_entry) {
+            pc = s->active->callback_entry;
+            s->active->callback_entry = 0;
+            continue;
+        }
+        if (!error && s->active->pending_aot) return resume_translated_leaf(s);
+        if (!s->active->pending_avx && error != UC_ERR_INSN_INVALID) {
+            if (!error && !s->active->exit_requested && !s->active->invalid_import &&
                 read_reg(s->engine, UC_X86_REG_RIP) != end) {
                 size_t timed_out = 0;
                 uc_query(s->engine, UC_QUERY_TIMEOUT, &timed_out);
+                if (!timed_out && s->running_workers && count < remaining) {
+                    remaining -= count;
+                    pc = read_reg(s->engine, UC_X86_REG_RIP);
+                    if (schedule_workers(s)) continue;
+                }
                 fprintf(stderr, "Guest execution exhausted its %s budget\n", timed_out ? "time" : "instruction");
                 return UC_ERR_RESOURCE;
             }
             return error;
         }
-        if (s->avx_calls - initial_avx >= 128) return UC_ERR_RESOURCE;
+        if (avx_handoffs++ >= 128) return UC_ERR_RESOURCE;
         const uint64_t rip = read_reg(s->engine, UC_X86_REG_RIP);
         if (!resume_avx(s, rip)) return error ? error : UC_ERR_INSN_INVALID;
         pc = read_reg(s->engine, UC_X86_REG_RIP);
     }
 }
 
-static uc_err call_guest(Startup *s, uint64_t pc, uint64_t arg0, uint64_t arg1) {
+static uc_err call_guest_args(Startup *s, uint64_t pc, const uint64_t args[6]) {
     const uint64_t sp = BB_AOT_STACK_BASE + STACK_SIZE - 8;
     store64(s->stack + STACK_SIZE - 8, AOT_RETURN);
     write_reg(s->engine, UC_X86_REG_RSP, sp);
-    write_reg(s->engine, UC_X86_REG_RDI, arg0);
-    write_reg(s->engine, UC_X86_REG_RSI, arg1);
-    write_reg(s->engine, UC_X86_REG_RDX, 0);
+    static const int registers[] = {UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX,
+                                    UC_X86_REG_RCX, UC_X86_REG_R8, UC_X86_REG_R9};
+    for (size_t i = 0; i < sizeof registers / sizeof *registers; ++i)
+        write_reg(s->engine, registers[i], args[i]);
     return execute_guest(s, pc, AOT_RETURN);
+}
+
+static uc_err call_guest(Startup *s, uint64_t pc, uint64_t arg0, uint64_t arg1) {
+    return call_guest_args(s, pc, (const uint64_t[6]){arg0, arg1});
 }
 
 static int reached_return(const Startup *s) {
@@ -789,7 +1314,7 @@ static int run_finalizers(Startup *s) {
     while (s->finalizer_count && remaining--) {
         const uint64_t callback = s->finalizers[--s->finalizer_count];
         if (call_guest(s, callback, 0, 0) || !reached_return(s) ||
-            s->invalid_import || s->exit_requested) return 0;
+            s->active->invalid_import || s->active->exit_requested) return 0;
     }
     return !s->finalizer_count;
 }
@@ -844,7 +1369,7 @@ static int verify_sync(Startup *s) {
     uint32_t id;
     memcpy(&id, s->scratch + 288, sizeof id);
     uint64_t args[6] = {id, 1, BB_AOT_SCRATCH_BASE + 296};
-    if (dispatch_sema(s, SEMA_WAIT, "Zxa0VhQVTsk", args) != UINT32_C(0x8002003c) ||
+    if (dispatch_sema(s, SEMA_WAIT, "Zxa0VhQVTsk", args) != ORBIS_ETIMEDOUT ||
         dispatch_sema(s, SEMA_SIGNAL, "4czppHBiriw", args) ||
         dispatch_sema(s, SEMA_WAIT, "Zxa0VhQVTsk", args) ||
         dispatch_sema(s, SEMA_DELETE, "R1Jvn8bSCW8", args))
@@ -874,7 +1399,7 @@ static int verify_once(Startup *s) {
     s->verifying_once = 1;
     for (unsigned attempt = 0; attempt < 2; ++attempt)
         if (call_guest(s, GUEST_ONCE_FIXTURE, control, GUEST_ONCE_FIXTURE_CALLBACK) ||
-            !reached_return(s) || read_reg(s->engine, UC_X86_REG_RAX) || s->once_depth)
+            !reached_return(s) || read_reg(s->engine, UC_X86_REG_RAX) || s->active->once_depth)
             return 0;
     s->verifying_once = 0;
     if (load64(s->scratch + 352) != 1 || load64(s->scratch + 360) != 1) return 0;
@@ -927,19 +1452,101 @@ static int verify_avx_handoff(Startup *s) {
     return 1;
 }
 
+static uint64_t find_import(const Startup *s, const char *name) {
+    for (uint64_t i = 0; i < s->boot->import_count; ++i)
+        if (!strcmp(s->boot->names[i], name)) return BB_AOT_IMPORT_BASE + i * BB_AOT_IMPORT_STRIDE;
+    return 0;
+}
+
+static int verify_threads(Startup *s) {
+    const uint64_t base = BB_AOT_SCRATCH_BASE + 1024;
+    unsigned char *data = s->scratch + 1024;
+    const uint64_t create = find_import(s, "6UgtwV+0zb4#p#J");
+    const uint64_t join = find_import(s, "onNY9Byn-W8#p#J");
+    const uint64_t thread_exit = find_import(s, "3kg7rT0NQIs#p#J");
+    uint64_t fixture[] = {
+        find_import(s, "Zxa0VhQVTsk#p#J"), 0, find_import(s, "aI+OeCz8xrQ#p#J"),
+        base + 128, base + 136, find_import(s, "9UK1vLZQft4#p#J"),
+        find_import(s, "WKAXJ4XBPQ4#p#J"), find_import(s, "tn3VlD0hG60#p#J"),
+        0, 0, 0, 0, 0,
+    };
+    if (!create || !join || !thread_exit || !fixture[0] || !fixture[2] ||
+        !fixture[5] || !fixture[6] || !fixture[7]) return 0;
+
+    /* x86 guest: record GS/FS, RSP and pthread_self, then wait on a semaphore
+       and condition. Return 42 either through RET or through scePthreadExit. */
+    static const unsigned char code[] = {
+        0x53, 0x48, 0x89, 0xfb, 0x65, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x43,
+        0x48, 0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x43, 0x60, 0x48, 0x89,
+        0x63, 0x50, 0xff, 0x53, 0x10, 0x48, 0x89, 0x43, 0x58, 0x8b, 0x7b, 0x08, 0xbe, 0x01, 0x00, 0x00,
+        0x00, 0x31, 0xd2, 0xff, 0x13, 0x85, 0xc0, 0x75, 0x37, 0x48, 0x8b, 0x7b, 0x18, 0xff, 0x53, 0x28,
+        0x85, 0xc0, 0x75, 0x2c, 0x48, 0x8b, 0x7b, 0x20, 0x48, 0x8b, 0x73, 0x18, 0xff, 0x53, 0x30, 0x85,
+        0xc0, 0x75, 0x1d, 0x48, 0x8b, 0x7b, 0x18, 0xff, 0x53, 0x38, 0x85, 0xc0, 0x75, 0x12, 0xb8, 0x2a,
+        0x00, 0x00, 0x00, 0x48, 0x8b, 0x4b, 0x40, 0x48, 0x85, 0xc9, 0x74, 0x04, 0x89, 0xc7, 0xff, 0xd1,
+        0x5b, 0xc3,
+    };
+    if (uc_mem_write(s->engine, GUEST_THREAD_FIXTURE, code, sizeof code)) return 0;
+
+    const uint64_t label = base + 160;
+    memcpy(data + 160, "thread probe", sizeof "thread probe");
+    const uint64_t semaphore_slot[6] = {base + 144, label, 0, 0, 1};
+    if (dispatch_sema(s, SEMA_CREATE, "188x57JYp0g", semaphore_slot)) return 0;
+    fixture[1] = (uint32_t)load64(data + 144);
+    const uint64_t sema[6] = {fixture[1], 1};
+    const uint64_t create_args[6] = {base + 112, 0, GUEST_THREAD_FIXTURE, base, label};
+    const size_t finished = s->workers_finished;
+    s->verifying_thread = 1;
+
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        fixture[8] = pass ? thread_exit : 0;
+        memcpy(data, fixture, sizeof fixture);
+        if (call_guest_args(s, create, create_args) || !reached_return(s) ||
+            read_reg(s->engine, UC_X86_REG_RAX)) return 0;
+        const uint64_t token = load64(data + 112);
+        const HostHandle *h = handle(s, token, WORKER_THREAD);
+        if (!h) return 0;
+        const Worker *w = h->pointer;
+        const uint64_t deadline = runtime_wait_clock() + UINT64_C(1000000000);
+        while (!runtime_sema_waiters((uint32_t)fixture[1])) {
+            if (s->worker_failed || runtime_wait_clock() >= deadline || !schedule_workers(s)) return 0;
+        }
+        if (load64(data + 72) != w->thread_pointer || load64(data + 96) != w->thread_pointer ||
+            w->thread_pointer == s->regions->thread_pointer || load64(data + 88) != token ||
+            !inside(w->exec.stack_base, w->exec.stack_size, load64(data + 80), 8) ||
+            read_reg(s->engine, UC_X86_REG_GS_BASE) != s->regions->thread_pointer ||
+            dispatch_sema(s, SEMA_SIGNAL, "4czppHBiriw", sema)) return 0;
+        while (!s->cond_waiters) {
+            if (s->worker_failed || runtime_wait_clock() >= deadline || !schedule_workers(s)) return 0;
+        }
+        if (wait_lock(s, MUTEX_LOCK, fixture[3], NULL, deadline) ||
+            dispatch(s, COND_SIGNAL, "kDh-NfxgMtE", fixture[4], 0, 0) ||
+            dispatch(s, MUTEX_UNLOCK, "tn3VlD0hG60", fixture[3], 0, 0) ||
+            call_guest(s, join, token, base + 120) || !reached_return(s) ||
+            read_reg(s->engine, UC_X86_REG_RAX) || load64(data + 120) != 42 ||
+            handle(s, token, WORKER_THREAD)) return 0;
+    }
+    s->verifying_thread = 0;
+    if (s->workers_finished != finished + 2 ||
+        dispatch_sema(s, SEMA_DELETE, "R1Jvn8bSCW8", sema) ||
+        dispatch(s, MUTEX_DESTROY, "2Of0f+3mhhE", fixture[3], 0, 0) ||
+        dispatch(s, COND_DESTROY, "g+PZd2hiacg", fixture[4], 0, 0)) return 0;
+    puts("Guest thread probe verified stack, TLS, blocking waits and join");
+    return 1;
+}
+
 static void report_stop(const Startup *s, const char *phase, uc_err error) {
     const uint64_t rip = read_reg(s->engine, UC_X86_REG_RIP);
     const uint64_t index = (rip - BB_AOT_IMPORT_BASE) / BB_AOT_IMPORT_STRIDE;
     printf("%s stopped at guest RIP %#" PRIx64 " (%s)", phase, rip, uc_strerror(error));
     if (index < s->boot->import_count)
         printf(", import %s (%s)", s->boot->names[index], runtime_import_name(s->boot->names[index]));
-    if (s->fault_size)
+    if (s->active->fault_size)
         printf(", fault address %#" PRIx64 " size %d, rsp %#" PRIx64,
-               s->fault_address, s->fault_size, read_reg(s->engine, UC_X86_REG_RSP));
+               s->active->fault_address, s->active->fault_size, read_reg(s->engine, UC_X86_REG_RSP));
     puts("");
     if (error == UC_ERR_WRITE_UNMAPPED || error == UC_ERR_READ_UNMAPPED) {
         uint64_t frame = read_reg(s->engine, UC_X86_REG_RBP);
-        for (unsigned depth = 0; depth < 8 && inside(BB_AOT_STACK_BASE, STACK_SIZE, frame, 16); ++depth) {
+        for (unsigned depth = 0; depth < 8 && inside(s->active->stack_base, s->active->stack_size, frame, 16); ++depth) {
             const unsigned char *slot = span(s, frame, 16, 1);
             if (!slot) break;
             printf("  guest return %#" PRIx64 "\n", load64(slot + 8));
@@ -952,8 +1559,15 @@ static void report_stop(const Startup *s, const char *phase, uc_err error) {
 
 int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions) {
     Startup s = {.boot = boot, .regions = regions};
+    s.main = (Execution){.stack_base = BB_AOT_STACK_BASE, .stack_size = STACK_SIZE, .tls_base = TLS_BASE};
+    s.active = &s.main;
+    if (pthread_mutex_init(&s.gate, NULL)) return 1;
     uc_err err = uc_open(UC_ARCH_X86, UC_MODE_64, &s.engine);
-    if (err) return 1;
+    if (err) {
+        pthread_mutex_destroy(&s.gate);
+        return 1;
+    }
+    pthread_mutex_lock(&s.gate);
     s.stack = mmap(NULL, STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     int result = 1;
     uc_hook import_hook, leaf_hook, fault_hook, once_hook;
@@ -985,8 +1599,10 @@ int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions) {
     write_reg(s.engine, UC_X86_REG_FS_BASE, regions->thread_pointer);
     write_reg(s.engine, UC_X86_REG_GS_BASE, regions->thread_pointer);
     write_reg(s.engine, UC_X86_REG_MXCSR, 0x1f80);
+    if (uc_context_alloc(s.engine, &s.main.cpu) || uc_context_alloc(s.engine, &s.initial_cpu) ||
+        uc_context_save(s.engine, s.initial_cpu)) goto done;
     if (!verify_x87(&s) || !verify_finalizers(&s) || !bb_aot_memory_verify() ||
-        !verify_sync(&s) || !verify_once(&s) || !verify_avx_handoff(&s)) {
+        !verify_sync(&s) || !verify_once(&s) || !verify_avx_handoff(&s) || !verify_threads(&s)) {
         fputs("ARM64 compatibility instruction, callback or memory probe failed\n", stderr);
         goto done;
     }
@@ -995,7 +1611,7 @@ int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions) {
         const uint64_t entry = AOT_BASE + boot->modules[i].init;
         printf("Starting linked module %" PRIu64 " at %#" PRIx64 "\n", i, entry);
         err = call_guest(&s, entry, 0, 0);
-        if (err || s.invalid_import || !reached_return(&s) || (uint32_t)read_reg(s.engine, UC_X86_REG_RAX)) {
+        if (err || s.main.invalid_import || !reached_return(&s) || (uint32_t)read_reg(s.engine, UC_X86_REG_RAX)) {
             report_stop(&s, "Module initializer", err);
             goto done;
         }
@@ -1004,20 +1620,42 @@ int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions) {
     printf("Translated module tail calls: %zu\n", s.aot_calls);
     printf("Entering eboot on ARM64 at guest RIP %#" PRIx64 "\n", AOT_BASE + boot->entry);
     s.booting_eboot = 1;
+    s.boot_deadline = runtime_wait_clock() + UINT64_C(25000000000);
+    const size_t workers_before_eboot = s.workers_started;
+    const size_t finished_before_eboot = s.workers_finished;
     const size_t avx_before_eboot = s.avx_calls;
     err = call_guest(&s, AOT_BASE + boot->entry, BB_AOT_SCRATCH_BASE, GUEST_FINALIZER);
     report_stop(&s, "eboot", err);
     printf("eboot AVX handoffs: %zu\n", s.avx_calls - avx_before_eboot);
     printf("Guest finalizers registered: %zu\n", s.finalizer_count);
-    if (!err && s.exit_requested) {
-        s.exit_requested = 0;
-        if (run_finalizers(&s)) result = (int)(s.exit_code & 0xff);
+    printf("eboot guest workers: %zu started, %zu returned\n",
+           s.workers_started - workers_before_eboot, s.workers_finished - finished_before_eboot);
+    if (s.worker_failed) {
+        if (s.worker_frontier) result = 2;
+    } else if (!err && s.main.exit_requested) {
+        s.main.exit_requested = 0;
+        if (run_finalizers(&s)) result = (int)(s.main.exit_code & 0xff);
     } else if (err == UC_ERR_FETCH_UNMAPPED) {
         const uint64_t rip = read_reg(s.engine, UC_X86_REG_RIP);
         if (inside(BB_AOT_IMPORT_BASE, boot->import_count * BB_AOT_IMPORT_STRIDE, rip, 1))
             result = 2; /* Reached an unmapped guest import after entering eboot. */
     }
 done:
+    s.stopping = 1;
+    runtime_sema_stop_waits();
+    pthread_mutex_unlock(&s.gate);
+    for (size_t i = 0; i < MAX_WORKERS; ++i) {
+        Worker *w = s.workers[i];
+        if (!w) continue;
+        pthread_join(w->host, NULL);
+        pthread_mutex_lock(&s.gate);
+        s.workers[i] = NULL;
+        dispose_worker(w);
+        pthread_mutex_unlock(&s.gate);
+    }
+    if (s.main.cpu) uc_context_free(s.main.cpu);
+    if (s.initial_cpu) uc_context_free(s.initial_cpu);
+    pthread_mutex_destroy(&s.gate);
     uc_close(s.engine);
     bb_aot_memory_detach();
     if (s.stack != MAP_FAILED) munmap(s.stack, STACK_SIZE);

@@ -235,9 +235,8 @@ int main(int argc, char **argv) {
     return 0;
 }
 
-/* This executable exercises initialization only, which never waits. */
+/* Startup waits are bounded by the compatibility engine. */
 void runtime_wait_note(int kind, uint64_t ns) {
     (void)kind;
     (void)ns;
-    fail("unexpected runtime wait");
 }

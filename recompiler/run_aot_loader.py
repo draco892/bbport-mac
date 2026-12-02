@@ -165,7 +165,8 @@ def run(game, out, *, startup=False):
             checkpoints = ('Module 0 initializer returned 0', 'Module 1 initializer returned 0',
                            'Translated module tail calls: 1', 'Entering eboot on ARM64',
                            'Direct-memory probe verified aliases, protection, unmap and release',
-                           'AVX handoff verified')
+                           'AVX handoff verified',
+                           'Guest thread probe verified stack, TLS, blocking waits and join')
             if result.returncode not in (0, 2) or not all(line in result.stdout for line in checkpoints):
                 raise ValueError(f'ARM64 startup did not reach its checkpoints; see {out / "startup.log"}')
         for name in ('bb-probe-aot', 'boot-linked.bin', *(['content.bin'] if startup else [])):
