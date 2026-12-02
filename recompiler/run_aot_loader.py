@@ -145,6 +145,7 @@ def run(game, out, *, startup=False):
                         TOP / 'src/runtime_mutex.c', TOP / 'src/runtime_thread.c', TOP / 'src/runtime_rwlock.c',
                         TOP / 'src/runtime_sema.c', TOP / 'src/runtime_time.c',
                         TOP / 'src/runtime_content.c', TOP / 'src/runtime_file.c',
+                        TOP / 'src/runtime_startup_services.c',
                         TOP / 'src/runtime_memory.c', TOP / 'src/runtime_imports.c',
                         folder / 'fios.o', unicorn_root / 'lib/libunicorn.a', '-lm',
                         '-o', binary], check=True, timeout=60)
@@ -166,7 +167,9 @@ def run(game, out, *, startup=False):
                            'Translated module tail calls: 1', 'Entering eboot on ARM64',
                            'Direct-memory probe verified aliases, protection, unmap and release',
                            'AVX handoff verified',
-                           'Guest thread probe verified stack, TLS, blocking waits and join')
+                           'Guest thread probe verified stack, TLS, blocking waits and join',
+                           'Runtime: UserService initialized (user 1 logged in)',
+                           'ARM64 startup: sceCommonDialogInitialize returned 0')
             if result.returncode not in (0, 2) or not all(line in result.stdout for line in checkpoints):
                 raise ValueError(f'ARM64 startup did not reach its checkpoints; see {out / "startup.log"}')
         for name in ('bb-probe-aot', 'boot-linked.bin', *(['content.bin'] if startup else [])):

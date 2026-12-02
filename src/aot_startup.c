@@ -110,7 +110,7 @@ typedef enum {
     SELF, ATTR_INIT, ATTR_GET, ATTR_AFFINITY, ATTR_DESTROY, ATTR_SET_WORD, ATTR_SET_INT, ATTR_SET_PARAM,
     RW_INIT, RW_DESTROY, RW_READ, RW_WRITE, RW_TRY_READ, RW_TRY_WRITE, RW_UNLOCK, RW_TIMED_READ, RW_TIMED_WRITE,
     SEMA_CREATE, SEMA_WAIT, SEMA_SIGNAL, SEMA_POLL, SEMA_CANCEL, SEMA_DELETE,
-    GETTIMEOFDAY, SYSMODULE, CONTENT_INIT, CONTENT_PARAM, PTHREAD_ONCE,
+    GETTIMEOFDAY, SYSMODULE, CONTENT_INIT, CONTENT_PARAM, USER_INIT, COMMON_DIALOG_INIT, PTHREAD_ONCE,
     THREAD_CREATE, THREAD_JOIN, THREAD_DETACH, THREAD_YIELD, THREAD_EXIT,
     THREAD_AFFINITY_SET, THREAD_AFFINITY_GET, THREAD_PRIO_SET, THREAD_PRIO_GET,
     COND_WAIT, COND_TIMED_WAIT,
@@ -153,6 +153,8 @@ static Import import_kind(const char *name) {
         {"g8cM39EUZ6o#M#N", SYSMODULE}, {"fMP5NHUOaMk#M#N", SYSMODULE},
         {"eR2bZFAAU0Q#M#N", SYSMODULE},
         {"R9lA82OraNs#c#d", CONTENT_INIT}, {"99b82IKXpH4#c#d", CONTENT_PARAM},
+        {"j3YMu1MVNNo#D#E", USER_INIT},
+        {"uoUpLGNkygk#Z#a", COMMON_DIALOG_INIT},
         {"14bOACANTBo#p#J", PTHREAD_ONCE},
         {"6UgtwV+0zb4#p#J", THREAD_CREATE}, {"onNY9Byn-W8#p#J", THREAD_JOIN},
         {"4qGrR6eoP9Y#p#J", THREAD_DETACH}, {"T72hz6ffq08#p#J", THREAD_YIELD},
@@ -440,6 +442,18 @@ static uint64_t dispatch(Startup *s, Import op, const char *name, uint64_t a, ui
         int32_t (ABI *fn)(uint32_t, int32_t *) = (void *)runtime_content_resolve(name);
         const uint32_t status = (uint32_t)fn((uint32_t)a, &value);
         if (!status) memcpy(slot, &value, sizeof value);
+        return status;
+    }
+    if (op == USER_INIT) {
+        int32_t priority;
+        const unsigned char *params = a ? span(s, a, sizeof priority, 1) : NULL;
+        if (a && !params) return UINT32_C(0x80960005);
+        if (params) memcpy(&priority, params, sizeof priority);
+        return (uint32_t)runtime_user_initialize(params ? &priority : NULL);
+    }
+    if (op == COMMON_DIALOG_INIT) {
+        const uint32_t status = (uint32_t)runtime_common_dialog_initialize();
+        if (!status) puts("ARM64 startup: sceCommonDialogInitialize returned 0");
         return status;
     }
     if (op == PROC_PARAM) return AOT_BASE + s->boot->procparam;

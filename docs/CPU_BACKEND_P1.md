@@ -206,8 +206,9 @@ eboot, using the same runtime allocator as the x86 process and mirroring its
 changes into Unicorn. The memory probe covers physical aliases, read-only
 protection, unmap, and direct-memory release. The observed run initializes
 read-write locks, semaphores and AppContent, sets up thread attributes, and
-starts the guest worker `Core.Logging.BackgroundStrategy`. The current eboot
-run reaches the unresolved `sceUserServiceInitialize` import.
+starts the guest worker `Core.Logging.BackgroundStrategy`. It initializes
+UserService and CommonDialog through the shared offline runtime and reaches
+the unresolved `sceSystemServiceParamGetInt` import.
 
 Each guest worker has a host pthread, an x86 register context, a separate
 guarded guest stack, and a fresh copy of the static TLS templates. The workers
