@@ -76,17 +76,38 @@ size_t runtime_tls_fixup(unsigned char *code, size_t size);
 #endif
 void runtime_thread_attach_main(void);
 int32_t *runtime_errno(void);
+typedef struct { uint32_t bits[4]; } BbGuestSigset;
+ABI uintptr_t runtime_guest_signal(int sig, uintptr_t handler);
+ABI int32_t runtime_guest_sigprocmask(int how, const BbGuestSigset *set, BbGuestSigset *old);
+ABI int32_t runtime_guest_sigfillset(BbGuestSigset *set);
+ABI int32_t runtime_guest_sigemptyset(BbGuestSigset *set);
 uintptr_t runtime_sema_resolve(const char *name);
 void runtime_sema_report(void);
 unsigned runtime_sema_waiters(uint32_t id);
 void runtime_sema_stop_waits(void);
 uintptr_t runtime_time_resolve(const char *name);
+uint64_t runtime_process_time_us(void);
+uint64_t runtime_process_time_counter(void);
+typedef struct { int64_t sec, nsec; } BbGuestTimespec;
+ABI int32_t runtime_kernel_clock_gettime(uint32_t id, BbGuestTimespec *ts);
+ABI int32_t runtime_posix_clock_gettime(uint32_t id, BbGuestTimespec *ts);
+ABI int32_t runtime_posix_clock_getres(uint32_t id, BbGuestTimespec *ts);
 void runtime_content_configure(const uint32_t values[5]);
 int runtime_content_read_profile(const char *path);
 uintptr_t runtime_content_resolve(const char *name);
 void runtime_content_report(void);
 ABI int32_t runtime_user_initialize(const void *params);
 ABI int32_t runtime_common_dialog_initialize(void);
+#define BB_SYSTEM_PARAMETER_ERROR ((int32_t)0x80A10003)
+ABI int32_t runtime_system_param_get_int(int32_t id, int32_t *value);
+ABI int32_t runtime_np_set_content_restriction(const void *restriction);
+ABI int32_t runtime_offline_service_create(void);
+ABI int32_t runtime_offline_net_initialize(void);
+ABI int32_t runtime_offline_net_pool_create(const char *name, int size, int flags);
+ABI int32_t runtime_offline_http_set_nonblock(int32_t id, int32_t enabled);
+#define BB_HTTP_INVALID_VALUE ((int32_t)0x80431077)
+ABI int32_t runtime_offline_http_create_epoll(int32_t ctx, void **handle);
+ABI int32_t runtime_offline_http_add_header(int32_t id, const char *name, const char *value, uint32_t mode);
 /* An import names `nid`: the NID alone decides (the hash of the symbol's name), whatever library
  * letters the game's import carries (pthread_mutex_lock is libScePosix's in one game, libkernel's
  * in another). */
@@ -99,6 +120,16 @@ typedef struct { const char *name; void *function; } RuntimeExport;
 const char *runtime_symbol(const char *nid);
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *nid);
 uintptr_t runtime_kernel_resolve(const char *name);
+typedef struct {
+    uint32_t dev, ino;
+    uint16_t mode, nlink;
+    uint32_t uid, gid, rdev;
+    BbGuestTimespec atime, mtime, ctime;
+    int64_t size, blocks;
+    uint32_t blksize, flags, gen;
+    int32_t lspare;
+    BbGuestTimespec birthtime;
+} BbGuestStat;
 uintptr_t runtime_file_resolve(const char *name);
 uintptr_t runtime_services_resolve(const char *name);
 /* Online play (runtime_net.c, BB_ONLINE=1): the online module answers the network and PSN imports. */
@@ -135,6 +166,17 @@ void *runtime_low_map_high(size_t size, int prot); /* macOS low heap: top of the
 uintptr_t runtime_ajm_resolve(const char *name);
 void runtime_ajm_report(void);
 uintptr_t runtime_audio_resolve(const char *name);
+typedef struct {
+    uint16_t output;
+    uint8_t channel, reserved;
+    int16_t volume;
+    uint16_t reroute;
+    uint64_t flag, reserved64[2];
+} BbAudioPortState;
+#define BB_AUDIO_MAX_PORT_BYTES (2048 * 8 * 4)
+#define BB_AUDIO_INVALID_POINTER ((int32_t)0x80260004)
+int32_t runtime_audio_buffer_size(int32_t handle, size_t *bytes);
+int32_t runtime_audio_output_checked(int32_t handle, const void *data, size_t bytes);
 void runtime_audio_report(void);
 uintptr_t runtime_pad_resolve(const char *name);
 void runtime_pad_report(void);

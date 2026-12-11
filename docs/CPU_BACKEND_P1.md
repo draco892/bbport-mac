@@ -185,7 +185,10 @@ out/cpu-real-tools/bin/python recompiler/run_aot_loader.py --game-dir asset/CUSA
 ```
 
 The native executable uses the ARM64 Unicorn static library from the Python
-environment. It executes the libc and libSceFios2 initializers in link order
+environment, LibAtrac9 from the source submodule, and SDL3 from the ARM64
+dependency prefix (`deps-arm64` by default, overridable with `BB_DEPS_ARM64`).
+The startup probe defaults to the silent audio timer. It executes the libc
+and libSceFios2 initializers in link order
 and enters eboot, with one validated AOT tail call during libc initialization.
 Unicorn handles guest control flow, and the host bridge dispatches the supported
 imports with checked guest addresses and opaque handle tokens. The probe also
@@ -207,8 +210,15 @@ changes into Unicorn. The memory probe covers physical aliases, read-only
 protection, unmap, and direct-memory release. The observed run initializes
 read-write locks, semaphores and AppContent, sets up thread attributes, and
 starts the guest worker `Core.Logging.BackgroundStrategy`. It initializes
-UserService and CommonDialog through the shared offline runtime and reaches
-the unresolved `sceSystemServiceParamGetInt` import.
+UserService and CommonDialog, reads the system language and initializes the
+offline Net, SSL and HTTP services. The loader also bridges libc's guest
+signal masks and clocks. The observed startup starts the FD4 and EzWorkPool
+workers, initializes AJM in `MOMainThread`, and starts the FMOD mixer,
+output, and streaming workers.
+The loader supports opening ports, setting volume and submitting samples.
+It copies guest audio buffers before releasing the CPU engine for pacing.
+Basic file operations use the existing virtual file system with checked
+guest paths and buffers.
 
 Each guest worker has a host pthread, an x86 register context, a separate
 guarded guest stack, and a fresh copy of the static TLS templates. The workers
@@ -221,9 +231,12 @@ after both a normal return and `scePthreadExit`.
 Registered AVX sites are compiled ahead of time from the linked image's
 source modules. The runtime checks their exact bytes, exchanges YMM, RFLAGS
 and MXCSR state, and resumes at the following guest instruction. It exposes
-checked guest memory for the supported AVX read operands. The startup checks
-a synthetic handoff, a real VXORPS site in isolation, and two variable blends
-along the eboot path. Additional AVX forms and sites remain open.
+checked guest memory for supported AVX loads and stores. The startup checks
+a synthetic handoff and a real VXORPS site in isolation. The observed eboot
+path also uses AOT handoffs for packed moves, variable blends, `VINSERTF128`,
+`VEXTRACTF128`, and `VPUNPCKLQDQ`. The unpack preserves both source lanes
+when the destination aliases a source, fixing a reproducible guest allocator
+fault in Unicorn.
 
 The [register-only SIMD/FP increment](CPU_BACKEND_SIMD.md) now passes 53,040,000
 snapshots per AOT backend with zero differences, plus known-answer and rejection

@@ -23,18 +23,7 @@
 #define MAX_FILES 1024
 #define MAX_MOUNTS 64 /* app0, 16 save data slots, 16 add-ons and the rest */
 
-typedef struct { int64_t sec, nsec; } GuestTimespec;
-typedef struct {
-    uint32_t dev, ino;
-    uint16_t mode, nlink;
-    uint32_t uid, gid, rdev;
-    GuestTimespec atime, mtime, ctime;
-    int64_t size, blocks;
-    uint32_t blksize, flags, gen;
-    int32_t lspare;
-    GuestTimespec birthtime;
-} GuestStat;
-_Static_assert(sizeof(GuestStat)==120,"FreeBSD stat layout");
+_Static_assert(sizeof(BbGuestStat)==120,"FreeBSD stat layout");
 
 typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Listing;
 /* commit: a save file opened for writing is written to a temporary copy (temp), which replaces
@@ -209,14 +198,14 @@ static Listing *list_directory(const char *path) {
     closedir(d);
     return l;
 }
-static void convert_stat(const struct stat *s,GuestStat *g) {
+static void convert_stat(const struct stat *s,BbGuestStat *g) {
     memset(g,0,sizeof(*g));
     g->dev=(uint32_t)s->st_dev; g->ino=(uint32_t)s->st_ino;
     g->mode=(uint16_t)s->st_mode; g->nlink=(uint16_t)s->st_nlink;
     g->size=s->st_size; g->blocks=s->st_blocks; g->blksize=(uint32_t)s->st_blksize;
-    g->atime=(GuestTimespec){s->st_atim.tv_sec,s->st_atim.tv_nsec};
-    g->mtime=(GuestTimespec){s->st_mtim.tv_sec,s->st_mtim.tv_nsec};
-    g->ctime=(GuestTimespec){s->st_ctim.tv_sec,s->st_ctim.tv_nsec};
+    g->atime=(BbGuestTimespec){s->st_atim.tv_sec,s->st_atim.tv_nsec};
+    g->mtime=(BbGuestTimespec){s->st_mtim.tv_sec,s->st_mtim.tv_nsec};
+    g->ctime=(BbGuestTimespec){s->st_ctim.tv_sec,s->st_ctim.tv_nsec};
     g->birthtime=g->ctime;
 }
 static File *get(int fd) {
@@ -660,7 +649,7 @@ static int64_t do_lseek(int fd,int64_t offset,int whence) {
     off_t r=lseek(f->host,offset,whence);
     return r<0 ? -errno : r;
 }
-static int64_t do_fstat(int fd,GuestStat *out) {
+static int64_t do_fstat(int fd,BbGuestStat *out) {
     if (save_trace()) { File *t=get(fd); if (t && save_path(t->path)) printf("Save trace: fstat(fd %d)\n",fd); }
     int h=host_fd(fd);
     if (h<0) return -EBADF;
@@ -669,7 +658,7 @@ static int64_t do_fstat(int fd,GuestStat *out) {
     if (fstat(h,&s)) return -errno;
     convert_stat(&s,out); return 0;
 }
-static int64_t do_stat(const char *guest,GuestStat *out) {
+static int64_t do_stat(const char *guest,BbGuestStat *out) {
     char path[1024]; struct stat s;
     int e=translate(guest,path,sizeof(path));
     if (e) return -e;
@@ -768,8 +757,8 @@ PAIR(pread,(int fd,void *b,uint64_t n,int64_t o),(fd,b,n,o))
 PAIR(write,(int fd,const void *b,uint64_t n),(fd,b,n))
 PAIR(pwrite,(int fd,const void *b,uint64_t n,int64_t o),(fd,b,n,o))
 PAIR(lseek,(int fd,int64_t o,int w),(fd,o,w))
-PAIR(fstat,(int fd,GuestStat *s),(fd,s))
-PAIR(stat,(const char *p,GuestStat *s),(p,s))
+PAIR(fstat,(int fd,BbGuestStat *s),(fd,s))
+PAIR(stat,(const char *p,BbGuestStat *s),(p,s))
 PAIR(getdents,(int fd,char *b,uint64_t n,int64_t *base),(fd,b,n,base))
 PAIR(rename,(const char *a,const char *b),(a,b))
 PAIR(ftruncate,(int fd,int64_t l),(fd,l))
@@ -783,7 +772,7 @@ static ABI int64_t posix_rmdir(const char *p) { return posix(path_op(p,1,0)); }
 static ABI int64_t sce_unlink(const char *p) { return sce(path_op(p,2,0)); }
 static ABI int64_t posix_unlink(const char *p) { return posix(path_op(p,2,0)); }
 static ABI int32_t sce_check_reachability(const char *p) {
-    GuestStat s; return (int32_t)sce(do_stat(p,&s));
+    BbGuestStat s; return (int32_t)sce(do_stat(p,&s));
 }
 
 static const RuntimeExport exports[]={

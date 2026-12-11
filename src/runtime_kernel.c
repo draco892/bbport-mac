@@ -36,48 +36,8 @@ typedef struct { int64_t sec, usec; } GuestTimeval;
 static int32_t fail_posix(int e) { *runtime_errno()=runtime_guest_errno(e); return -1; }
 
 /* ---- clocks and sleeping ---- */
-static struct timespec process_start;
-__attribute__((constructor)) static void remember_start(void) { clock_gettime(CLOCK_MONOTONIC,&process_start); }
-static int host_clock(uint32_t id,clockid_t *out) {
-    switch (id) {
-    case 0: case 9: case 10: *out=CLOCK_REALTIME; return 1;            /* REALTIME(_PRECISE/_FAST) */
-    case 4: case 11: case 12: case 5: case 7: case 8: *out=CLOCK_MONOTONIC; return 1; /* MONOTONIC/UPTIME */
-    case 13: *out=CLOCK_REALTIME_COARSE; return 1;                    /* SECOND */
-    case 14: *out=CLOCK_THREAD_CPUTIME_ID; return 1;
-    case 2: case 15: *out=CLOCK_PROCESS_CPUTIME_ID; return 1;         /* PROF/PROCTIME */
-    case 16: case 17: case 18: case 19: *out=CLOCK_MONOTONIC; return 1; /* PS4 network clocks */
-    default: return 0;
-    }
-}
-static int clock_read(uint32_t id,GuestTimespec *ts) {
-    clockid_t host;
-    if (!ts || !host_clock(id,&host)) return EINVAL;
-    struct timespec t;
-    if (clock_gettime(host,&t)) return errno;
-    if (id==13) t.tv_nsec=0;
-    ts->sec=t.tv_sec; ts->nsec=t.tv_nsec; return 0;
-}
-static ABI int32_t kernel_clock_gettime(uint32_t id,GuestTimespec *ts) {
-    int e=clock_read(id,ts); return e ? ERR(runtime_guest_errno(e)) : 0;
-}
-static ABI int32_t posix_clock_gettime(uint32_t id,GuestTimespec *ts) {
-    int e=clock_read(id,ts); return e ? fail_posix(e) : 0;
-}
-static ABI int32_t posix_clock_getres(uint32_t id,GuestTimespec *ts) {
-    clockid_t host; struct timespec t;
-    if (!host_clock(id,&host)) return fail_posix(EINVAL);
-    if (clock_getres(host,&t)) return fail_posix(errno);
-    if (ts) { ts->sec=t.tv_sec; ts->nsec=t.tv_nsec; }
-    return 0;
-}
-static ABI uint64_t process_time(void) {
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
-    return (uint64_t)(t.tv_sec-process_start.tv_sec)*1000000+(uint64_t)((t.tv_nsec-process_start.tv_nsec)/1000);
-}
-static ABI uint64_t process_time_counter(void) {
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
-    return (uint64_t)(t.tv_sec-process_start.tv_sec)*1000000000+(uint64_t)(t.tv_nsec-process_start.tv_nsec);
-}
+static ABI uint64_t process_time(void) { return runtime_process_time_us(); }
+static ABI uint64_t process_time_counter(void) { return runtime_process_time_counter(); }
 static ABI uint64_t process_time_frequency(void) { return 1000000000; }
 static ABI uint64_t read_tsc(void) { return __rdtsc(); }
 static uint64_t tsc_hz;
@@ -93,8 +53,6 @@ static ABI uint64_t tsc_frequency(void) {
     return tsc_hz;
 }
 /* Shared with the GPU library so flip/label timestamps use the guest's clock. */
-uint64_t runtime_process_time_us(void) { return process_time(); }
-uint64_t runtime_process_time_counter(void) { return process_time_counter(); }
 uint64_t runtime_tsc_frequency(void) { return tsc_frequency(); }
 /* bbport (frame stats): how often and how long the game sleeps (it polls GPU labels that way). */
 static _Atomic uint64_t sleep_calls, sleep_total_ns;
@@ -194,28 +152,6 @@ static ABI int32_t print_backtrace(void) {
     fputs("Runtime: guest requested a backtrace (not available)\n",stderr);
     return 0;
 }
-typedef struct { uint32_t bits[4]; } GuestSigset;
-static _Thread_local GuestSigset signal_mask;
-static uintptr_t handlers[128];
-static ABI uintptr_t guest_signal(int sig,uintptr_t handler) {
-    if (sig<=0 || sig>=128) { *runtime_errno()=22; return (uintptr_t)-1; } /* SIG_ERR */
-    uintptr_t old=handlers[sig]; handlers[sig]=handler;
-    printf("Runtime: guest signal(%d) handler recorded (host signals are not forwarded)\n",sig);
-    return old;
-}
-static ABI int32_t guest_sigprocmask(int how,const GuestSigset *set,GuestSigset *old) {
-    if (old) *old=signal_mask;
-    if (!set) return 0;
-    for (int i=0;i<4;++i) {
-        if (how==1) signal_mask.bits[i]|=set->bits[i];        /* SIG_BLOCK */
-        else if (how==2) signal_mask.bits[i]&=~set->bits[i];  /* SIG_UNBLOCK */
-        else if (how==3) signal_mask.bits[i]=set->bits[i];    /* SIG_SETMASK */
-        else return fail_posix(EINVAL);
-    }
-    return 0;
-}
-static ABI int32_t guest_sigfillset(GuestSigset *set) { if (!set) return fail_posix(EINVAL); memset(set,0xff,sizeof(*set)); return 0; }
-static ABI int32_t guest_sigemptyset(GuestSigset *set) { if (!set) return fail_posix(EINVAL); memset(set,0,sizeof(*set)); return 0; }
 typedef struct { GuestTimeval utime, stime; int64_t rest[14]; } GuestRusage;
 static ABI int32_t guest_getrusage(int who,GuestRusage *out) {
     struct rusage r;
@@ -307,8 +243,8 @@ static ABI int32_t posix_key_delete(uint32_t k) { int32_t r=key_delete(k); retur
 static ABI int32_t posix_key_set(uint32_t k,void *v) { int32_t r=key_set(k,v); return r ? r&0xffff : 0; }
 
 static const RuntimeExport exports[]={
-    {"sceKernelClockGettime",kernel_clock_gettime}, {"clock_gettime",posix_clock_gettime},
-    {"clock_getres",posix_clock_getres},
+    {"sceKernelClockGettime",runtime_kernel_clock_gettime}, {"clock_gettime",runtime_posix_clock_gettime},
+    {"clock_getres",runtime_posix_clock_getres},
     {"sceKernelGetProcessTime",process_time}, {"sceKernelGetProcessTimeCounter",process_time_counter},
     {"sceKernelGetProcessTimeCounterFrequency",process_time_frequency},
     {"sceKernelReadTsc",read_tsc}, {"sceKernelGetTscFrequency",tsc_frequency},
@@ -322,8 +258,8 @@ static const RuntimeExport exports[]={
     {"sceKernelDebugRaiseException",raise_exception},
     {"sceKernelDebugRaiseExceptionOnReleaseMode",raise_exception},
     {"sceKernelPrintBacktraceWithModuleInfo",print_backtrace},
-    {"signal",guest_signal}, {"sigprocmask",guest_sigprocmask}, {"_sigprocmask",guest_sigprocmask},
-    {"sigfillset",guest_sigfillset}, {"sigemptyset",guest_sigemptyset},
+    {"signal",runtime_guest_signal}, {"sigprocmask",runtime_guest_sigprocmask}, {"_sigprocmask",runtime_guest_sigprocmask},
+    {"sigfillset",runtime_guest_sigfillset}, {"sigemptyset",runtime_guest_sigemptyset},
     {"getrusage",guest_getrusage}, {"sysctl",guest_sysctl},
     {"scePthreadOnce",thread_once}, {"pthread_once",posix_once},
     {"scePthreadKeyCreate",key_create}, {"scePthreadKeyDelete",key_delete},

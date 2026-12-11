@@ -13,13 +13,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <SDL3/SDL.h>
 
 #define PORTS 25
 #define ERR_NOT_OPENED ((int32_t)0x80260001)
 #define ERR_INVALID_PORT ((int32_t)0x80260003)
-#define ERR_INVALID_POINTER ((int32_t)0x80260004)
+#define ERR_INVALID_POINTER BB_AUDIO_INVALID_POINTER
 #define ERR_PORT_FULL ((int32_t)0x80260005)
 #define ERR_INVALID_SIZE ((int32_t)0x80260006)
 #define ERR_INVALID_FORMAT ((int32_t)0x80260007)
@@ -43,13 +44,13 @@ typedef struct {
     uint64_t stat_start_ns, stat_last_ns, stat_max_gap_ns; /* BB_AUDIO_STATS */
     unsigned stat_starved, stat_buffers; int stat_min_queued;
 } Port;
-typedef struct { uint16_t output; uint8_t channel, reserved; int16_t volume; uint16_t reroute; uint64_t flag, reserved64[2]; } PortState;
-_Static_assert(sizeof(PortState)==32,"AudioOut port state layout");
+_Static_assert(sizeof(BbAudioPortState)==32,"AudioOut port state layout");
 
 static pthread_mutex_t table_lock=PTHREAD_MUTEX_INITIALIZER;
 static Port ports[PORTS];
 static int initialized, sdl_ready=-1;
-static size_t buffers_out, ports_opened;
+static _Atomic size_t buffers_out;
+static size_t ports_opened;
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000000u+(uint64_t)t.tv_nsec; }
 static void sleep_until(uint64_t deadline) {
@@ -143,19 +144,37 @@ static ABI int32_t audio_close(int32_t handle) {
     pthread_mutex_unlock(&table_lock);
     return p ? 0 : error;
 }
+static size_t port_bytes(const Port *p) {
+    return (size_t)p->frames * (size_t)p->channels * (size_t)p->sample_bytes;
+}
+
+int32_t runtime_audio_buffer_size(int32_t handle, size_t *bytes) {
+    int32_t error = 0;
+    pthread_mutex_lock(&table_lock);
+    Port *p = port_of(handle, &error);
+    if (p) *bytes = port_bytes(p);
+    pthread_mutex_unlock(&table_lock);
+    return error;
+}
+
 /* `pace`: wait for this port's next period. sceAudioOutOutputs waits once for all its ports. */
-static int32_t output_port(int32_t handle, const void *data, int pace) {
+static int32_t output_port(int32_t handle, const void *data, size_t available, int pace) {
     int32_t error=0;
     pthread_mutex_lock(&table_lock);
     Port *p=port_of(handle,&error);
+    if (p) pthread_mutex_lock(&p->lock);
     pthread_mutex_unlock(&table_lock);
     if (!p) return error;
-    pthread_mutex_lock(&p->lock);
-    size_t samples=(size_t)p->frames*(size_t)p->channels, bytes=samples*(size_t)p->sample_bytes;
+    const size_t bytes = port_bytes(p);
+    if (data && available < bytes) {
+        pthread_mutex_unlock(&p->lock);
+        return ERR_INVALID_POINTER;
+    }
+    const size_t samples = (size_t)p->frames * (size_t)p->channels;
     uint64_t period=(uint64_t)p->frames*1000000000u/48000u;
     if (data) {
         /* Apply per-channel volume and map PS4 8ch (L R C LFE SL SR BL BR) to SDL 7.1 order. */
-        unsigned char converted[2048*8*4];
+        unsigned char converted[BB_AUDIO_MAX_PORT_BYTES];
         static const int remap[8]={0,1,2,3,6,7,4,5};
         for (size_t f=0;f<(size_t)p->frames;++f) for (int c=0;c<p->channels;++c) {
             int target=p->channels==8 && !p->std_layout ? remap[c] : c;
@@ -211,7 +230,10 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
     pthread_mutex_unlock(&p->lock);
     return data ? (int32_t)samples : 0;
 }
-static ABI int32_t audio_output(int32_t handle, const void *data) { return output_port(handle,data,1); }
+int32_t runtime_audio_output_checked(int32_t handle, const void *data, size_t bytes) {
+    return output_port(handle, data, bytes, 1);
+}
+static ABI int32_t audio_output(int32_t handle, const void *data) { return output_port(handle,data,SIZE_MAX,1); }
 typedef struct { int32_t handle; const void *data; } OutputParam;
 static ABI int32_t audio_outputs(const OutputParam *params, uint32_t count) {
     if (!params) return ERR_INVALID_POINTER;
@@ -219,7 +241,7 @@ static ABI int32_t audio_outputs(const OutputParam *params, uint32_t count) {
     int32_t result=0;
     /* One period per call for all ports (FMOD feeds main and BGM together): pacing every
        port would halve the rate and starve both. */
-    for (uint32_t i=0;i<count;++i) { int32_t r=output_port(params[i].handle,params[i].data,i==0); if (r<0) return r; result=r; }
+    for (uint32_t i=0;i<count;++i) { int32_t r=output_port(params[i].handle,params[i].data,SIZE_MAX,i==0); if (r<0) return r; result=r; }
     return result;
 }
 static ABI int32_t audio_volume(int32_t handle, int32_t flags, const int32_t *volume) {
@@ -237,7 +259,7 @@ static ABI int32_t audio_volume(int32_t handle, int32_t flags, const int32_t *vo
     pthread_mutex_unlock(&p->lock);
     return 0;
 }
-static ABI int32_t audio_state(int32_t handle, PortState *state) {
+static ABI int32_t audio_state(int32_t handle, BbAudioPortState *state) {
     int32_t error=0;
     pthread_mutex_lock(&table_lock);
     Port *p=port_of(handle,&error);

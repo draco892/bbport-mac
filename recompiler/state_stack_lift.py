@@ -19,7 +19,8 @@ AVX_FP = (0x58, 0x5c, 0x59, 0x5e)
 AVX_LOGIC = ('and', 'andnot', 'or', 'xor')
 AVX_PACKED_LOGIC = (0xdb, 0xdf, 0xeb, 0xef)
 AVX_OPS = ('avx_load', 'avx_store', 'avx_fp', 'avx_logic', 'avx_copy', 'avx_zero_upper',
-           'avx_broadcast', 'avx_insert', 'avx_compare', 'avx_blend')
+           'avx_broadcast', 'avx_insert', 'avx_compare', 'avx_blend', 'avx_unpack_low_qwords',
+           'avx_insert_half', 'avx_extract_half')
 
 
 @dataclass(frozen=True)
@@ -226,6 +227,16 @@ def decode_avx(code, pc):
     reg = ((modrm >> 3) & 7) | ((extension & 4) << 1)
     rhs = (modrm & 7) | ((extension & 1) << 3)
     width = 32 if control & 4 else 16
+    if opcode_map == 3 and pp == 1 and not control & 0x80 and width == 32 and modrm >> 6 == 3:
+        end = opcode + 2
+        if form in (0x18, 0x19) and end == len(code):
+            raise ValueError('truncated VEX immediate')
+        if form == 0x18:
+            return Instruction(pc, code[pc:end + 1], 'avx_insert_half', reg=reg, amount=code[end] & 1,
+                               vector_lhs=(~control >> 3) & 15, vector_rhs=rhs)
+        if form == 0x19 and control & 0x78 == 0x78:
+            return Instruction(pc, code[pc:end + 1], 'avx_extract_half', reg=rhs, amount=code[end] & 1,
+                               vector_rhs=reg)
     if opcode_map in (2, 3) and pp == 1 and not control & 0x80:
         broadcast = opcode_map == 2 and form in (0x18, 0x19) and control & 0x78 == 0x78
         insert = opcode_map == 3 and form == 0x21 and width == 16
@@ -247,6 +258,12 @@ def decode_avx(code, pc):
                                vector_bytes=width, lane_bits=lane)
     if opcode_map != 1:
         return None
+    if form == 0x6c and pp == 1:
+        address, end = None, opcode + 2
+        if modrm >> 6 != 3:
+            address, end = decode_address(code, end, modrm, extension, allow_rip=True)
+        return Instruction(pc, code[pc:end], 'avx_unpack_low_qwords', reg=reg, memory=address,
+                           vector_lhs=(~control >> 3) & 15, vector_rhs=rhs, vector_bytes=width)
     if form in (0x2e, 0x2f) and pp <= 1 and width == 16 and control & 0x78 == 0x78:
         address, end = None, opcode + 2
         if modrm >> 6 != 3:
@@ -423,7 +440,7 @@ def scalar_for_adjust(insn):
 
 def support_ir():
     return '''
-define i1 @ss_valid(ptr %map, i64 %limit) {
+define internal i1 @ss_valid(ptr %map, i64 %limit) {
  %pp = getelementptr i8, ptr %map, i64 0
  %bp = getelementptr i8, ptr %map, i64 8
  %np = getelementptr i8, ptr %map, i64 16
@@ -444,7 +461,7 @@ define i1 @ss_valid(ptr %map, i64 %limit) {
  %valid = and i1 %v0, %v1
  ret i1 %valid
 }
-define i1 @ss_access(ptr %state, ptr %map, i64 %address, i64 %right, i64 %pc, i64 %width) {
+define internal i1 @ss_access(ptr %state, ptr %map, i64 %address, i64 %right, i64 %pc, i64 %width) {
  %bp = getelementptr i8, ptr %map, i64 8
  %np = getelementptr i8, ptr %map, i64 16
  %rp = getelementptr i8, ptr %map, i64 24
@@ -480,7 +497,7 @@ fault:
 ok:
  ret i1 true
 }
-define i64 @ss_read(ptr %state, ptr %map, i64 %address, i64 %pc) {
+define internal i64 @ss_read(ptr %state, ptr %map, i64 %address, i64 %pc) {
  %ok = call i1 @ss_access(ptr %state, ptr %map, i64 %address, i64 1, i64 %pc, i64 8)
  br i1 %ok, label %read, label %failed
 read:
@@ -494,7 +511,7 @@ read:
 failed:
  ret i64 0
 }
-define void @ss_write(ptr %state, ptr %map, i64 %address, i64 %value, i64 %pc) {
+define internal void @ss_write(ptr %state, ptr %map, i64 %address, i64 %value, i64 %pc) {
  %ok = call i1 @ss_access(ptr %state, ptr %map, i64 %address, i64 2, i64 %pc, i64 8)
  br i1 %ok, label %write, label %failed
 write:
@@ -508,7 +525,7 @@ write:
 failed:
  ret void
 }
-define ptr @ss_select(ptr %data, ptr %stack, i64 %address, i1 %stack_fallback) {
+define internal ptr @ss_select(ptr %data, ptr %stack, i64 %address, i1 %stack_fallback) {
  %dbp = getelementptr i8, ptr %data, i64 8
  %dnp = getelementptr i8, ptr %data, i64 16
  %sbp = getelementptr i8, ptr %stack, i64 8
@@ -712,6 +729,39 @@ def lift(specification, *, mapped=False, real=False, image_limit=0x10000, root_r
                 preserved = emit(f'and i64 {flags}, {-1 ^ 0x8d5}')
                 value = emit(f'or i64 {preserved}, {compared}')
                 lines.append(f'  store i64 {value}, ptr {flagptr}, align 1')
+            elif insn.op == 'avx_insert_half':
+                low = xmm(insn.vector_lhs if insn.amount else insn.vector_rhs)
+                high = xmm(insn.vector_rhs) if insn.amount else ymm_high(insn.vector_lhs)
+                src_low = emit(f'load i128, ptr {low}, align 1')
+                src_high = emit(f'load i128, ptr {high}, align 1')
+                lines.append(f'  store i128 {src_low}, ptr {xmm(insn.reg)}, align 1')
+                lines.append(f'  store i128 {src_high}, ptr {ymm_high(insn.reg)}, align 1')
+            elif insn.op == 'avx_extract_half':
+                source = ymm_high(insn.vector_rhs) if insn.amount else xmm(insn.vector_rhs)
+                value = emit(f'load i128, ptr {source}, align 1')
+                lines.append(f'  store i128 {value}, ptr {xmm(insn.reg)}, align 1')
+                lines.append(f'  store i128 0, ptr {ymm_high(insn.reg)}, align 1')
+            elif insn.op == 'avx_unpack_low_qwords':
+                right = xmm(insn.vector_rhs)
+                if insn.memory is not None:
+                    address, mapping = locate(insn.memory, next_pc)
+                    right = checked_host(address, mapping, 1, offset, insn.vector_bytes, f'avx_unpack{insn.pc}')
+
+                def unpack_half(lhs, rhs, dest):
+                    low = emit(f'load i64, ptr {lhs}, align 1')
+                    high = emit(f'load i64, ptr {rhs}, align 1')
+                    second = emit(f'getelementptr i8, ptr {dest}, i64 8')
+                    lines.append(f'  store i64 {low}, ptr {dest}, align 1')
+                    lines.append(f'  store i64 {high}, ptr {second}, align 1')
+
+                unpack_half(xmm(insn.vector_lhs), right, xmm(insn.reg))
+                upper = ymm_high(insn.reg)
+                if insn.vector_bytes == 32:
+                    high_right = (emit(f'getelementptr i8, ptr {right}, i64 16')
+                                  if insn.memory is not None else ymm_high(insn.vector_rhs))
+                    unpack_half(ymm_high(insn.vector_lhs), high_right, upper)
+                else:
+                    lines.append(f'  store i128 0, ptr {upper}, align 1')
             elif insn.op == 'avx_blend':
                 lane = insn.lane_bits
                 ty = f'<{128 // lane} x i{lane}>'

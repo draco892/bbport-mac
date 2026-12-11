@@ -110,7 +110,11 @@ typedef enum {
     SELF, ATTR_INIT, ATTR_GET, ATTR_AFFINITY, ATTR_DESTROY, ATTR_SET_WORD, ATTR_SET_INT, ATTR_SET_PARAM,
     RW_INIT, RW_DESTROY, RW_READ, RW_WRITE, RW_TRY_READ, RW_TRY_WRITE, RW_UNLOCK, RW_TIMED_READ, RW_TIMED_WRITE,
     SEMA_CREATE, SEMA_WAIT, SEMA_SIGNAL, SEMA_POLL, SEMA_CANCEL, SEMA_DELETE,
-    GETTIMEOFDAY, SYSMODULE, CONTENT_INIT, CONTENT_PARAM, USER_INIT, COMMON_DIALOG_INIT, PTHREAD_ONCE,
+    GETTIMEOFDAY, SYSMODULE, CONTENT_INIT, CONTENT_PARAM, USER_INIT, COMMON_DIALOG_INIT,
+    SYSTEM_PARAM, NP_RESTRICTION, NET_INIT, NET_POOL_CREATE, SSL_INIT, HTTP_INIT, HTTP_TEMPLATE, HTTP_NONBLOCK,
+    HTTP_EPOLL_CREATE, HTTP_ADD_HEADER, SIGPROCMASK, CLOCK_GETTIME, KERNEL_CLOCK_GETTIME, PROCESS_TIME, KERNEL_USLEEP,
+    AJM_INIT, AJM_REGISTER, AUDIO_INIT, AUDIO_OPEN, AUDIO_VOLUME, AUDIO_OUTPUT, AUDIO_STATE,
+    FILE_OPEN, FILE_CLOSE, FILE_STAT, FILE_FSTAT, FILE_READ, FILE_PREAD, FILE_LSEEK, PTHREAD_ONCE,
     THREAD_CREATE, THREAD_JOIN, THREAD_DETACH, THREAD_YIELD, THREAD_EXIT,
     THREAD_AFFINITY_SET, THREAD_AFFINITY_GET, THREAD_PRIO_SET, THREAD_PRIO_GET,
     COND_WAIT, COND_TIMED_WAIT,
@@ -154,7 +158,24 @@ static Import import_kind(const char *name) {
         {"eR2bZFAAU0Q#M#N", SYSMODULE},
         {"R9lA82OraNs#c#d", CONTENT_INIT}, {"99b82IKXpH4#c#d", CONTENT_PARAM},
         {"j3YMu1MVNNo#D#E", USER_INIT},
-        {"uoUpLGNkygk#Z#a", COMMON_DIALOG_INIT},
+        {"uoUpLGNkygk#Z#a", COMMON_DIALOG_INIT}, {"fZo48un7LK4#V#W", SYSTEM_PARAM},
+        {"A2CQ3kgSopQ#R#S", NP_RESTRICTION},
+        {"Nlev7Lg8k3A#E#F", NET_INIT}, {"dgJBaeJnGpo#E#F", NET_POOL_CREATE},
+        {"hdpVEUDFW3s#L#M", SSL_INIT}, {"A9cVMUtEp4Y#K#L", HTTP_INIT},
+        {"0gYjPTR-6cY#K#L", HTTP_TEMPLATE}, {"s2-NPIvz+iA#K#L", HTTP_NONBLOCK},
+        {"6381dWF+xsQ#K#L", HTTP_EPOLL_CREATE}, {"EY28T2bkN7k#K#L", HTTP_ADD_HEADER},
+        {"6xVpy0Fdq+I#p#J", SIGPROCMASK}, {"aPcyptbOiZs#p#J", SIGPROCMASK},
+        {"lLMT9vJAck0#p#J", CLOCK_GETTIME}, {"4J2sUJmuHZQ#p#J", PROCESS_TIME},
+        {"QBi7HCK03hw#p#J", KERNEL_CLOCK_GETTIME},
+        {"1jfXLRVzisc#p#J", KERNEL_USLEEP},
+        {"dl+4eHSzUu4#N#O", AJM_INIT}, {"Q3dyFuwGn64#N#O", AJM_REGISTER},
+        {"JfEPXVxhFqA#G#H", AUDIO_INIT}, {"ekNvsT22rsY#G#H", AUDIO_OPEN}, {"b+uAV89IlxE#G#H", AUDIO_VOLUME},
+        {"QOQtbeDqsT4#G#H", AUDIO_OUTPUT},
+        {"GrQ9s4IrNaQ#G#H", AUDIO_STATE},
+        {"eV9wAD2riIA#p#J", FILE_STAT},
+        {"1G3lF1Gg1k8#p#J", FILE_OPEN}, {"UK2Tl2DWUns#p#J", FILE_CLOSE},
+        {"kBwCPsYX-m4#p#J", FILE_FSTAT}, {"Cg4srZ6TKbU#p#J", FILE_READ},
+        {"+r3rMFwItV4#p#J", FILE_PREAD}, {"oib76F-12fk#p#J", FILE_LSEEK},
         {"14bOACANTBo#p#J", PTHREAD_ONCE},
         {"6UgtwV+0zb4#p#J", THREAD_CREATE}, {"onNY9Byn-W8#p#J", THREAD_JOIN},
         {"4qGrR6eoP9Y#p#J", THREAD_DETACH}, {"T72hz6ffq08#p#J", THREAD_YIELD},
@@ -276,6 +297,7 @@ static HostHandle *handle(Startup *s, uint64_t token, HandleKind kind) {
 }
 
 #define ORBIS_EINVAL UINT32_C(0x80020016)
+#define ORBIS_EFAULT UINT32_C(0x8002000e)
 #define ORBIS_ENOMEM UINT32_C(0x8002000c)
 #define ORBIS_EBUSY UINT32_C(0x80020010)
 #define ORBIS_ESRCH UINT32_C(0x80020003)
@@ -455,6 +477,118 @@ static uint64_t dispatch(Startup *s, Import op, const char *name, uint64_t a, ui
         const uint32_t status = (uint32_t)runtime_common_dialog_initialize();
         if (!status) puts("ARM64 startup: sceCommonDialogInitialize returned 0");
         return status;
+    }
+    if (op == SYSTEM_PARAM) {
+        unsigned char *slot = span(s, b, sizeof(int32_t), 2);
+        if (!slot) return (uint32_t)BB_SYSTEM_PARAMETER_ERROR;
+        int32_t value;
+        const uint32_t status = (uint32_t)runtime_system_param_get_int((int32_t)a, &value);
+        if (!status) {
+            memcpy(slot, &value, sizeof value);
+            printf("ARM64 startup: sceSystemServiceParamGetInt(%d) returned %d\n", (int32_t)a, value);
+        }
+        return status;
+    }
+    if (op == NP_RESTRICTION) {
+        /* x86-64 ABI: size, age, padding, count and a guest pointer. */
+        const unsigned char *restriction = a ? span(s, a, 24, 1) : NULL;
+        if (a && !restriction) return UINT32_C(0x80550003);
+        const uint32_t status = (uint32_t)runtime_np_set_content_restriction(restriction);
+        if (!status) puts("ARM64 startup: sceNpSetContentRestriction returned 0");
+        return status;
+    }
+    if (op == NET_INIT) return (uint32_t)runtime_offline_net_initialize();
+    if (op == NET_POOL_CREATE) {
+        char label[64];
+        if (a && !copy_guest_string(s, a, label, sizeof label)) return UINT32_C(0x80410116);
+        return (uint32_t)runtime_offline_net_pool_create(a ? label : NULL, (int32_t)b, (int32_t)c);
+    }
+    if (op == SSL_INIT || op == HTTP_INIT || op == HTTP_TEMPLATE) {
+        const int32_t id = runtime_offline_service_create();
+        if (op == HTTP_INIT) printf("ARM64 startup: sceHttpInit returned %d\n", id);
+        return (uint32_t)id;
+    }
+    if (op == HTTP_NONBLOCK) {
+        const uint32_t status = (uint32_t)runtime_offline_http_set_nonblock((int32_t)a, (int32_t)b);
+        if (!status) puts("ARM64 startup: sceHttpSetNonblock returned 0");
+        return status;
+    }
+    if (op == HTTP_EPOLL_CREATE) {
+        unsigned char *slot = span(s, b, 8, 2);
+        if (!slot) return (uint32_t)BB_HTTP_INVALID_VALUE;
+        void *handle;
+        const uint32_t status = (uint32_t)runtime_offline_http_create_epoll((int32_t)a, &handle);
+        if (!status) {
+            store64(slot, (uintptr_t)handle);
+            puts("ARM64 startup: sceHttpCreateEpoll returned 0");
+        }
+        return status;
+    }
+    if (op == SIGPROCMASK) {
+        BbGuestSigset set, old;
+        const unsigned char *in = b ? span(s, b, sizeof set, 1) : NULL;
+        unsigned char *out = c ? span(s, c, sizeof old, 2) : NULL;
+        if ((b && !in) || (c && !out)) {
+            *runtime_errno() = 14; /* PS4 EFAULT */
+            return UINT32_MAX;
+        }
+        if (in) memcpy(&set, in, sizeof set);
+        const uint32_t status = (uint32_t)runtime_guest_sigprocmask((int32_t)a, in ? &set : NULL,
+                                                                    out ? &old : NULL);
+        if (!status && out) memcpy(out, &old, sizeof old);
+        return status;
+    }
+    if (op == CLOCK_GETTIME || op == KERNEL_CLOCK_GETTIME) {
+        BbGuestTimespec time;
+        unsigned char *out = span(s, b, sizeof time, 2);
+        if (!out) {
+            if (op == KERNEL_CLOCK_GETTIME) return b ? UINT32_C(0x8002000e) : ORBIS_EINVAL;
+            *runtime_errno() = 14; /* PS4 EFAULT */
+            return UINT32_MAX;
+        }
+        const uint32_t status = (uint32_t)(op == CLOCK_GETTIME
+            ? runtime_posix_clock_gettime((uint32_t)a, &time)
+            : runtime_kernel_clock_gettime((uint32_t)a, &time));
+        if (!status) memcpy(out, &time, sizeof time);
+        return status;
+    }
+    if (op == PROCESS_TIME) return runtime_process_time_us();
+    if (op == AJM_INIT) {
+        unsigned char *slot = span(s, b, sizeof(uint32_t), 2);
+        uint32_t id;
+        int32_t (ABI *init)(int64_t, uint32_t *) = (void *)runtime_ajm_resolve(name);
+        const uint32_t status = (uint32_t)init((int64_t)a, slot ? &id : NULL);
+        if (!status) memcpy(slot, &id, sizeof id);
+        return status;
+    }
+    if (op == AJM_REGISTER) {
+        int32_t (ABI *register_module)(uint32_t, uint32_t, int64_t) = (void *)runtime_ajm_resolve(name);
+        return (uint32_t)register_module((uint32_t)a, (uint32_t)b, (int64_t)c);
+    }
+    if (op == AUDIO_INIT) {
+        int32_t (ABI *init)(void) = (void *)runtime_audio_resolve(name);
+        return (uint32_t)init();
+    }
+    if (op == AUDIO_STATE) {
+        BbAudioPortState state;
+        unsigned char *out = span(s, b, sizeof state, 2);
+        if (!out) return (uint32_t)BB_AUDIO_INVALID_POINTER;
+        int32_t (ABI *get_state)(int32_t, BbAudioPortState *) = (void *)runtime_audio_resolve(name);
+        const uint32_t status = (uint32_t)get_state((int32_t)a, &state);
+        if (!status) memcpy(out, &state, sizeof state);
+        return status;
+    }
+    if (op == AUDIO_VOLUME) {
+        int32_t volume[8] = {0};
+        for (size_t i = 0; c && i < sizeof volume / sizeof *volume; ++i) {
+            if (!(b & (UINT64_C(1) << i))) continue;
+            const uint64_t address = c + i * sizeof volume[i];
+            const unsigned char *slot = address >= c ? span(s, address, sizeof volume[i], 1) : NULL;
+            if (!slot) return UINT32_C(0x80260004);
+            memcpy(&volume[i], slot, sizeof volume[i]);
+        }
+        int32_t (ABI *set_volume)(int32_t, int32_t, const int32_t *) = (void *)runtime_audio_resolve(name);
+        return (uint32_t)set_volume((int32_t)a, (int32_t)b, c ? volume : NULL);
     }
     if (op == PROC_PARAM) return AOT_BASE + s->boot->procparam;
     if (op == PTHREAD_ONCE) return start_once(s, a, b);
@@ -668,6 +802,48 @@ static uint64_t dispatch(Startup *s, Import op, const char *name, uint64_t a, ui
     return status;
 }
 
+static uint32_t dispatch_http_header(Startup *s, const uint64_t args[6]) {
+    char name[256], value[1024];
+    if ((args[1] && !copy_guest_string(s, args[1], name, sizeof name)) ||
+        (args[2] && !copy_guest_string(s, args[2], value, sizeof value)))
+        return (uint32_t)BB_HTTP_INVALID_VALUE;
+    return (uint32_t)runtime_offline_http_add_header((int32_t)args[0], args[1] ? name : NULL,
+                                                    args[2] ? value : NULL, (uint32_t)args[3]);
+}
+
+static uint32_t dispatch_audio_open(const char *name, const uint64_t args[6]) {
+    int32_t (ABI *open)(int32_t, int32_t, int32_t, uint32_t, uint32_t, uint32_t) =
+        (void *)runtime_audio_resolve(name);
+    return (uint32_t)open((int32_t)args[0], (int32_t)args[1], (int32_t)args[2], (uint32_t)args[3],
+                          (uint32_t)args[4], (uint32_t)args[5]);
+}
+
+static uint64_t dispatch_file(Startup *s, Import op, const char *name, const uint64_t a[6]) {
+    uintptr_t fn = runtime_file_resolve(name);
+    if (op == FILE_CLOSE) return ((int64_t (ABI *)(int))fn)((int)a[0]);
+    if (op == FILE_LSEEK)
+        return ((int64_t (ABI *)(int, int64_t, int))fn)((int)a[0], (int64_t)a[1], (int)a[2]);
+    if (op == FILE_READ || op == FILE_PREAD) {
+        unsigned char empty;
+        unsigned char *out = a[2] ? span(s, a[1], a[2], 2) : &empty;
+        if (!out) return ORBIS_EFAULT;
+        if (op == FILE_READ) return ((int64_t (ABI *)(int, void *, uint64_t))fn)((int)a[0], out, a[2]);
+        return ((int64_t (ABI *)(int, void *, uint64_t, int64_t))fn)((int)a[0], out, a[2], (int64_t)a[3]);
+    }
+
+    char path[1024];
+    if (op != FILE_FSTAT && !copy_guest_string(s, a[0], path, sizeof path)) return ORBIS_EFAULT;
+    if (op == FILE_OPEN)
+        return ((int64_t (ABI *)(const char *, int, int))fn)(path, (int)a[1], (int)a[2]);
+    BbGuestStat status;
+    unsigned char *out = span(s, a[1], sizeof status, 2);
+    if (!out) return ORBIS_EFAULT;
+    const uint64_t result = op == FILE_STAT ? ((int64_t (ABI *)(const char *, BbGuestStat *))fn)(path, &status)
+                                           : ((int64_t (ABI *)(int, BbGuestStat *))fn)((int)a[0], &status);
+    if (!result) memcpy(out, &status, sizeof status);
+    return result;
+}
+
 static void on_import(uc_engine *u, uint64_t address, uint32_t size, void *context) {
     (void)size;
     Startup *s = context;
@@ -688,7 +864,8 @@ static void on_import(uc_engine *u, uint64_t address, uint32_t size, void *conte
     uint32_t once_state = 0;
     if (once_control) memcpy(&once_state, once_control, sizeof once_state);
     if ((op == PTHREAD_ONCE && once_state == 2) ||
-        (op >= THREAD_CREATE && op <= THREAD_EXIT) || op == SEMA_WAIT ||
+        (op >= THREAD_CREATE && op <= THREAD_EXIT) || op == SEMA_WAIT || op == AUDIO_OUTPUT ||
+        op == KERNEL_USLEEP ||
         op == COND_WAIT || op == COND_TIMED_WAIT || op == MUTEX_LOCK || op == RW_READ || op == RW_WRITE ||
         op == RW_TIMED_READ || op == RW_TIMED_WRITE) {
         s->active->pending_import = idx + 1;
@@ -702,6 +879,9 @@ static void on_import(uc_engine *u, uint64_t address, uint32_t size, void *conte
     if (posix_sync && op == COND_INIT) native_name = "2Tb92quprl0";
     uint64_t value = mem ? bb_aot_memory_call(mem, name, args, memory_span, s)
         : op >= SEMA_CREATE && op <= SEMA_DELETE ? dispatch_sema(s, op, name, args)
+        : op == HTTP_ADD_HEADER ? dispatch_http_header(s, args)
+        : op == AUDIO_OPEN ? dispatch_audio_open(name, args)
+        : op >= FILE_OPEN && op <= FILE_LSEEK ? dispatch_file(s, op, name, args)
         : dispatch(s, op, native_name, args[0], args[1], args[2]);
     if (posix_sync) value &= UINT16_MAX;
     if (bb_aot_memory_failed()) s->active->invalid_import = 1;
@@ -740,61 +920,77 @@ static uc_err resume_translated_leaf(Startup *s) {
 }
 
 static int resume_avx(Startup *s, uint64_t rip) {
-    for (size_t i = 0; i < sizeof aot_avx_entries / sizeof *aot_avx_entries; ++i) {
-        if (rip != AOT_BASE + aot_avx_entries[i].offset) continue;
-        const size_t size = aot_avx_entries[i].size;
-        unsigned char code[15];
-        if (uc_mem_read(s->engine, rip, code, size) || memcmp(code, aot_avx_entries[i].bytes, size))
-            return 0;
-        if (!inside(AOT_BASE + AOT_AVX_PROBE, sizeof aot_avx_probe, rip, size)) {
-            if (!executable(s, rip) || !executable(s, rip + size - 1))
-                return 0;
-        }
-
-        const uint64_t flags = read_reg(s->engine, UC_X86_REG_RFLAGS);
-        BbCpuState cpu = {.rip = rip, .rflags = flags, .mxcsr = (uint32_t)read_reg(s->engine, UC_X86_REG_MXCSR)};
-        BbGuestRegions bridge = {.region_limit = s->regions->region_limit};
-        BbGuestMemory operand = {0};
-        if (aot_avx_entries[i].memory_size) {
-            for (size_t reg = 0; reg < sizeof gpr / sizeof *gpr; ++reg)
-                cpu.gpr[reg] = read_reg(s->engine, gpr[reg]);
-            uint64_t address = (uint64_t)aot_avx_entries[i].displacement;
-            if (aot_avx_entries[i].rip_relative) address += rip + size;
-            if (aot_avx_entries[i].base >= 0) address += cpu.gpr[aot_avx_entries[i].base];
-            if (aot_avx_entries[i].index >= 0)
-                address += cpu.gpr[aot_avx_entries[i].index] * aot_avx_entries[i].scale;
-            const uint64_t bytes = aot_avx_entries[i].memory_size;
-            unsigned char *backing = span(s, address, bytes, 1);
-            if (!backing) {
-                fprintf(stderr, "AVX operand outside readable guest memory at %#" PRIx64 "\n", address);
-                return 0;
+    const size_t count = sizeof aot_avx_entries / sizeof *aot_avx_entries;
+    size_t entry = 0;
+    while (entry < count && rip != AOT_BASE + aot_avx_entries[entry].offset) ++entry;
+    if (entry == count) {
+        /* Reuse byte-identical translations for position-independent stack
+           clears. Ordinary AVX sites still require an exact guest address. */
+        for (size_t i = 0; i < count; ++i) {
+            if (!aot_avx_entries[i].reusable) continue;
+            const size_t size = aot_avx_entries[i].size;
+            const unsigned char *code = span(s, rip, size, 1);
+            if (code && !memcmp(code, aot_avx_entries[i].bytes, size)) {
+                entry = i;
+                break;
             }
-            operand = (BbGuestMemory){.bytes = backing, .guest_base = address, .byte_size = bytes, .permissions = 1};
-            bridge.regions = &operand;
-            bridge.count = 1;
         }
-        for (int reg = 0; reg < 16; ++reg) {
-            uint64_t lanes[4];
-            if (uc_reg_read(s->engine, UC_X86_REG_YMM0 + reg, lanes)) return 0;
-            memcpy(cpu.xmm[reg], lanes, sizeof cpu.xmm[reg]);
-            memcpy(bridge.ymm_high[reg], lanes + 2, sizeof bridge.ymm_high[reg]);
-        }
-        BbGuestMemory unused_stack = {0};
-        aot_avx_entries[i].entry(&cpu, &bridge, &unused_stack);
-        if (cpu.status || cpu.rip != rip + size) return 0;
-        for (int reg = 0; reg < 16; ++reg) {
-            uint64_t lanes[4];
-            memcpy(lanes, cpu.xmm[reg], sizeof cpu.xmm[reg]);
-            memcpy(lanes + 2, bridge.ymm_high[reg], sizeof bridge.ymm_high[reg]);
-            if (uc_reg_write(s->engine, UC_X86_REG_YMM0 + reg, lanes)) return 0;
-        }
-        write_reg(s->engine, UC_X86_REG_MXCSR, cpu.mxcsr);
-        if (cpu.rflags != flags) write_reg(s->engine, UC_X86_REG_RFLAGS, cpu.rflags);
-        write_reg(s->engine, UC_X86_REG_RIP, cpu.rip);
-        ++s->avx_calls;
-        return 1;
     }
-    return 0;
+    if (entry == count) return 0;
+    const size_t size = aot_avx_entries[entry].size;
+    unsigned char code[15];
+    if (uc_mem_read(s->engine, rip, code, size) || memcmp(code, aot_avx_entries[entry].bytes, size))
+        return 0;
+    if (!inside(AOT_BASE + AOT_AVX_PROBE, sizeof aot_avx_probe, rip, size)) {
+        if (!executable(s, rip) || !executable(s, rip + size - 1))
+            return 0;
+    }
+
+    const uint64_t flags = read_reg(s->engine, UC_X86_REG_RFLAGS);
+    const uint64_t translated_pc = AOT_BASE + aot_avx_entries[entry].offset;
+    BbCpuState cpu = {.rip = translated_pc, .rflags = flags, .mxcsr = (uint32_t)read_reg(s->engine, UC_X86_REG_MXCSR)};
+    BbGuestRegions bridge = {.region_limit = s->regions->region_limit};
+    BbGuestMemory operand = {0};
+    if (aot_avx_entries[entry].memory_size) {
+        for (size_t reg = 0; reg < sizeof gpr / sizeof *gpr; ++reg)
+            cpu.gpr[reg] = read_reg(s->engine, gpr[reg]);
+        uint64_t address = (uint64_t)aot_avx_entries[entry].displacement;
+        if (aot_avx_entries[entry].rip_relative) address += rip + size;
+        if (aot_avx_entries[entry].base >= 0) address += cpu.gpr[aot_avx_entries[entry].base];
+        if (aot_avx_entries[entry].index >= 0)
+            address += cpu.gpr[aot_avx_entries[entry].index] * aot_avx_entries[entry].scale;
+        const uint64_t bytes = aot_avx_entries[entry].memory_size;
+        const uint8_t access = aot_avx_entries[entry].memory_access;
+        unsigned char *backing = span(s, address, bytes, access);
+        if (!backing) {
+            fprintf(stderr, "AVX operand outside %s guest memory at %#" PRIx64 "\n",
+                    access == 2 ? "writable" : "readable", address);
+            return 0;
+        }
+        operand = (BbGuestMemory){.bytes = backing, .guest_base = address, .byte_size = bytes, .permissions = access};
+        bridge.regions = &operand;
+        bridge.count = 1;
+    }
+    for (int reg = 0; reg < 16; ++reg) {
+        uint64_t lanes[4];
+        if (uc_reg_read(s->engine, UC_X86_REG_YMM0 + reg, lanes)) return 0;
+        memcpy(cpu.xmm[reg], lanes, sizeof cpu.xmm[reg]);
+        memcpy(bridge.ymm_high[reg], lanes + 2, sizeof bridge.ymm_high[reg]);
+    }
+    BbGuestMemory unused_stack = {0};
+    aot_avx_entries[entry].entry(&cpu, &bridge, &unused_stack);
+    if (cpu.status || cpu.rip != translated_pc + size) return 0;
+    for (int reg = 0; reg < 16; ++reg) {
+        uint64_t lanes[4];
+        memcpy(lanes, cpu.xmm[reg], sizeof cpu.xmm[reg]);
+        memcpy(lanes + 2, bridge.ymm_high[reg], sizeof bridge.ymm_high[reg]);
+        if (uc_reg_write(s->engine, UC_X86_REG_YMM0 + reg, lanes)) return 0;
+    }
+    write_reg(s->engine, UC_X86_REG_MXCSR, cpu.mxcsr);
+    if (cpu.rflags != flags) write_reg(s->engine, UC_X86_REG_RFLAGS, cpu.rflags);
+    write_reg(s->engine, UC_X86_REG_RIP, rip + size);
+    ++s->avx_calls;
+    return 1;
 }
 
 static void on_avx(uc_engine *u, uint64_t address, uint32_t size, void *context) {
@@ -1162,6 +1358,24 @@ static uint32_t wait_condition(Startup *s, const char *name, Import op, const ui
     return lock_result ? lock_result : result;
 }
 
+static uint32_t run_audio_output(Startup *s, int32_t handle, uint64_t address) {
+    unsigned char samples[BB_AUDIO_MAX_PORT_BYTES];
+    size_t bytes = 0;
+    if (address) {
+        int32_t status = runtime_audio_buffer_size(handle, &bytes);
+        if (status) return (uint32_t)status;
+        const unsigned char *data = bytes <= sizeof samples ? span(s, address, bytes, 1) : NULL;
+        if (!data) return (uint32_t)BB_AUDIO_INVALID_POINTER;
+        memcpy(samples, data, bytes);
+    }
+    /* Audio pacing can block while other guest threads are ready to run. */
+    Execution *exec = s->active;
+    if (!pause_engine(s, exec)) return ORBIS_EINVAL;
+    int32_t status = runtime_audio_output_checked(handle, address ? samples : NULL, bytes);
+    if (!resume_engine(s, exec)) return ORBIS_EINVAL;
+    return (uint32_t)status;
+}
+
 static uint32_t run_pending_import(Startup *s, uint64_t deadline) {
     Execution *exec = s->active;
     const char *name = s->boot->names[exec->pending_import - 1];
@@ -1221,6 +1435,15 @@ static uint32_t run_pending_import(Startup *s, uint64_t deadline) {
         if (!schedule_workers(s)) exec->invalid_import = 1;
     } else if (op == SEMA_WAIT) {
         result = wait_semaphore(s, name, a, deadline);
+    } else if (op == AUDIO_OUTPUT) {
+        result = run_audio_output(s, (int32_t)a[0], a[1]);
+    } else if (op == KERNEL_USLEEP) {
+        const uint64_t requested = runtime_wait_clock() + (uint64_t)(uint32_t)a[0] * 1000;
+        const uint64_t end = requested < deadline ? requested : deadline;
+        const struct timespec time = {(time_t)(end / 1000000000), (long)(end % 1000000000)};
+        if (!pause_engine(s, exec)) return ORBIS_EINVAL;
+        bb_sleep_until(&time);
+        result = resume_engine(s, exec) ? 0 : ORBIS_EINVAL;
     } else if (op == COND_WAIT || op == COND_TIMED_WAIT) {
         result = wait_condition(s, name, op, a, deadline);
     } else {
@@ -1245,7 +1468,6 @@ static uc_err execute_guest(Startup *s, uint64_t pc, uint64_t end) {
     const uint64_t deadline = s->booting_eboot ? s->boot_deadline
         : runtime_wait_clock() + UINT64_C(5000000000);
     const size_t instruction_budget = s->booting_eboot ? 500000000 : 3000000;
-    unsigned avx_handoffs = 0;
     size_t remaining = instruction_budget;
     for (;;) {
         const uint64_t now = runtime_wait_clock();
@@ -1296,9 +1518,9 @@ static uc_err execute_guest(Startup *s, uint64_t pc, uint64_t end) {
             }
             return error;
         }
-        if (avx_handoffs++ >= 128) return UC_ERR_RESOURCE;
         const uint64_t rip = read_reg(s->engine, UC_X86_REG_RIP);
         if (!resume_avx(s, rip)) return error ? error : UC_ERR_INSN_INVALID;
+        --remaining;
         pc = read_reg(s->engine, UC_X86_REG_RIP);
     }
 }
@@ -1428,10 +1650,14 @@ static int verify_avx_handoff(Startup *s) {
     const size_t before = s->avx_calls;
     const uint64_t broadcast = UINT64_C(0x3f800000);
     store64(s->scratch + 272, broadcast);
-    if (uc_reg_write(s->engine, UC_X86_REG_YMM2, a) || uc_reg_write(s->engine, UC_X86_REG_YMM3, b) ||
+    if (uc_reg_write(s->engine, UC_X86_REG_YMM0, a) || uc_reg_write(s->engine, UC_X86_REG_YMM1, b) ||
+        uc_reg_write(s->engine, UC_X86_REG_YMM2, a) || uc_reg_write(s->engine, UC_X86_REG_YMM3, b) ||
         call_guest(s, AOT_BASE + AOT_AVX_PROBE, BB_AOT_SCRATCH_BASE + 272, 0) || !reached_return(s) ||
         uc_reg_read(s->engine, UC_X86_REG_YMM2, result) ||
         result[0] != (a[0] ^ b[0]) || result[1] != (a[1] ^ b[1]) || result[2] || result[3])
+        return 0;
+    if (uc_reg_read(s->engine, UC_X86_REG_YMM0, result) ||
+        result[0] != b[0] || result[1] != a[0] || result[2] || result[3])
         return 0;
     if (uc_reg_read(s->engine, UC_X86_REG_YMM3, result) ||
         result[0] != b[0] || result[1] != b[1] || result[2] || result[3])
@@ -1439,8 +1665,16 @@ static int verify_avx_handoff(Startup *s) {
     const uint64_t pair = broadcast | (broadcast << 32);
     if (uc_reg_read(s->engine, UC_X86_REG_YMM4, result) ||
         result[0] != pair || result[1] != pair || result[2] || result[3]) return 0;
+    if (uc_reg_write(s->engine, UC_X86_REG_YMM0, a) || uc_reg_write(s->engine, UC_X86_REG_YMM2, b) ||
+        call_guest(s, AOT_BASE + AOT_AVX_PROBE + AOT_AVX_PROBE_HALVES, 0, 0) || !reached_return(s) ||
+        uc_reg_read(s->engine, UC_X86_REG_YMM0, result) ||
+        result[0] != a[0] || result[1] != a[1] || result[2] != b[0] || result[3] != b[1] ||
+        uc_reg_read(s->engine, UC_X86_REG_YMM1, result) ||
+        result[0] != b[0] || result[1] != b[1] || result[2] || result[3])
+        return 0;
     const uint64_t zero[] = {0, 0, 0, 0};
     if (s->avx_calls != before + AOT_AVX_PROBE_SITES ||
+        uc_reg_write(s->engine, UC_X86_REG_YMM0, zero) || uc_reg_write(s->engine, UC_X86_REG_YMM1, zero) ||
         uc_reg_write(s->engine, UC_X86_REG_YMM2, zero) || uc_reg_write(s->engine, UC_X86_REG_YMM3, zero) ||
         uc_reg_write(s->engine, UC_X86_REG_YMM4, zero))
         return 0;
@@ -1470,6 +1704,19 @@ static uint64_t find_import(const Startup *s, const char *name) {
     for (uint64_t i = 0; i < s->boot->import_count; ++i)
         if (!strcmp(s->boot->names[i], name)) return BB_AOT_IMPORT_BASE + i * BB_AOT_IMPORT_STRIDE;
     return 0;
+}
+
+static int verify_system_param_output(Startup *s) {
+    const uint64_t entry = find_import(s, "fZo48un7LK4#V#W");
+    /* Reject a null output and a write to the read-only import page. */
+    if (!entry) return 0;
+    const uint64_t invalid[] = {0, entry};
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        if (call_guest(s, entry, 1, invalid[i]) || !reached_return(s) ||
+            (uint32_t)read_reg(s->engine, UC_X86_REG_RAX) != (uint32_t)BB_SYSTEM_PARAMETER_ERROR)
+            return 0;
+    }
+    return 1;
 }
 
 static int verify_threads(Startup *s) {
@@ -1554,11 +1801,20 @@ static void report_stop(const Startup *s, const char *phase, uc_err error) {
     printf("%s stopped at guest RIP %#" PRIx64 " (%s)", phase, rip, uc_strerror(error));
     if (index < s->boot->import_count)
         printf(", import %s (%s)", s->boot->names[index], runtime_import_name(s->boot->names[index]));
+    if (index < s->boot->import_count) {
+        const unsigned char *ret = span(s, read_reg(s->engine, UC_X86_REG_RSP), 8, 1);
+        if (ret && executable(s, load64(ret))) printf(", caller returns to %#" PRIx64, load64(ret));
+    }
     if (s->active->fault_size)
         printf(", fault address %#" PRIx64 " size %d, rsp %#" PRIx64,
                s->active->fault_address, s->active->fault_size, read_reg(s->engine, UC_X86_REG_RSP));
     puts("");
     if (error == UC_ERR_WRITE_UNMAPPED || error == UC_ERR_READ_UNMAPPED) {
+        printf("  rax=%#" PRIx64 " rbx=%#" PRIx64 " rcx=%#" PRIx64 " rdx=%#" PRIx64
+               " rsi=%#" PRIx64 " rdi=%#" PRIx64 "\n",
+               read_reg(s->engine, UC_X86_REG_RAX), read_reg(s->engine, UC_X86_REG_RBX),
+               read_reg(s->engine, UC_X86_REG_RCX), read_reg(s->engine, UC_X86_REG_RDX),
+               read_reg(s->engine, UC_X86_REG_RSI), read_reg(s->engine, UC_X86_REG_RDI));
         uint64_t frame = read_reg(s->engine, UC_X86_REG_RBP);
         for (unsigned depth = 0; depth < 8 && inside(s->active->stack_base, s->active->stack_size, frame, 16); ++depth) {
             const unsigned char *slot = span(s, frame, 16, 1);
@@ -1603,6 +1859,7 @@ int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions) {
         goto done;
     }
     for (size_t i = 0; i < sizeof aot_avx_entries / sizeof *aot_avx_entries; ++i) {
+        if (!aot_avx_entries[i].force) continue;
         const uint64_t address = AOT_BASE + aot_avx_entries[i].offset;
         uc_hook avx_hook;
         if (uc_hook_add(s.engine, &avx_hook, UC_HOOK_CODE, on_avx, &s, address, address)) {
@@ -1616,7 +1873,8 @@ int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions) {
     if (uc_context_alloc(s.engine, &s.main.cpu) || uc_context_alloc(s.engine, &s.initial_cpu) ||
         uc_context_save(s.engine, s.initial_cpu)) goto done;
     if (!verify_x87(&s) || !verify_finalizers(&s) || !bb_aot_memory_verify() ||
-        !verify_sync(&s) || !verify_once(&s) || !verify_avx_handoff(&s) || !verify_threads(&s)) {
+        !verify_sync(&s) || !verify_once(&s) || !verify_avx_handoff(&s) || !verify_threads(&s) ||
+        !verify_system_param_output(&s)) {
         fputs("ARM64 compatibility instruction, callback or memory probe failed\n", stderr);
         goto done;
     }
@@ -1634,7 +1892,7 @@ int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions) {
     printf("Translated module tail calls: %zu\n", s.aot_calls);
     printf("Entering eboot on ARM64 at guest RIP %#" PRIx64 "\n", AOT_BASE + boot->entry);
     s.booting_eboot = 1;
-    s.boot_deadline = runtime_wait_clock() + UINT64_C(25000000000);
+    s.boot_deadline = runtime_wait_clock() + UINT64_C(75000000000);
     const size_t workers_before_eboot = s.workers_started;
     const size_t finished_before_eboot = s.workers_finished;
     const size_t avx_before_eboot = s.avx_calls;

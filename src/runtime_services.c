@@ -19,7 +19,6 @@
 #define USER_INVALID_ARGUMENT ((int32_t)0x80960005)
 #define USER_NO_EVENT ((int32_t)0x80960007)
 #define SYSTEM_NO_EVENT ((int32_t)0x80A10004)
-#define SYSTEM_PARAMETER ((int32_t)0x80A10003)
 #define NET_CTL_NOT_CONNECTED ((int32_t)0x80412108)
 #define NET_CTL_INVALID_ADDR ((int32_t)0x80412107)
 #define NP_SIGNED_OUT ((int32_t)0x80550006)
@@ -36,8 +35,7 @@
 #define TROPHY_INVALID ((int32_t)0x80551604)
 
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
-static int next_id=1;
-static int new_id(void) { pthread_mutex_lock(&lock); int id=next_id++; pthread_mutex_unlock(&lock); return id; }
+static int new_id(void) { return runtime_offline_service_create(); }
 static void note(const char *what) { printf("Runtime: %s\n",what); }
 
 /* ---- UserService ---- */
@@ -65,23 +63,13 @@ static ABI int32_t user_event(int32_t *event) {
 }
 
 /* ---- SystemService ---- */
-static int language(void) { const char *v=getenv("BB_LANGUAGE"); return v ? atoi(v) : 1; }
 static ABI int32_t system_param(int32_t id,int32_t *value) {
-    if (!value) return SYSTEM_PARAMETER;
-    switch (id) {
-    case 1: *value=language(); break;           /* language (1 = English US, 8 = Russian) */
-    case 2: *value=1; break;                    /* date format DD/MM/YYYY */
-    case 3: *value=1; break;                    /* 24-hour clock */
-    case 4: { time_t now=time(NULL); struct tm t; localtime_r(&now,&t); *value=(int32_t)(RUNTIME_TM_GMTOFF(t)/60); break; }
-    case 5: *value=0; break;                    /* summer time */
-    case 7: *value=0; break;                    /* parental level off */
-    case 1000: *value=1; break;                 /* enter button = cross */
-    default: fprintf(stderr,"STOP: unsupported system parameter %d\n",id); exit(21);
-    }
-    return 0;
+    const int32_t result=runtime_system_param_get_int(id,value);
+    if (value && result) { fprintf(stderr,"STOP: unsupported system parameter %d\n",id); exit(21); }
+    return result;
 }
 static ABI int32_t system_status(unsigned char *status) {
-    if (!status) return SYSTEM_PARAMETER;
+    if (!status) return BB_SYSTEM_PARAMETER_ERROR;
     memset(status,0,12); /* event_num=0, no overlay, foreground, normal CPU mode */
     return 0;
 }
@@ -91,10 +79,8 @@ static ABI int32_t launch_browser(void) { note("SystemService: web browser reque
 
 /* ---- NetCtl / Net / Http / Ssl: no network ---- */
 static int32_t net_errno;
-static ABI int32_t net_init(void) { return 0; }
 static ABI int32_t net_term(void) { return 0; }
 static ABI int32_t *net_errno_loc(void) { return &net_errno; }
-static ABI int32_t net_pool_create(const char *name,int size,int flags) { (void)name; (void)size; (void)flags; return new_id(); }
 static ABI int32_t net_pool_destroy(int id) { (void)id; return 0; }
 static ABI int32_t net_unreachable(void) { net_errno=51; return NET_ENETUNREACH; }
 static ABI int32_t net_epoll_create(const char *name,int flags) { (void)name; (void)flags; return new_id(); }
@@ -123,16 +109,9 @@ static ABI int32_t netctl_nat(uint32_t *info) {
     info[1]=0; info[2]=3; info[3]=0; /* stun failed, NAT type 3, no mapped address */
     return 0;
 }
-static ABI int32_t lib_init_id(void) { return new_id(); }
 static ABI int32_t ok_void(void) { return 0; }
 static ABI int32_t http_fail(void) { return HTTP_NETWORK; }
 /* Objects are created so setup code proceeds; any transfer fails as unplugged. */
-static ABI int32_t http_object(void) { return new_id(); }
-static ABI int32_t http_epoll(int32_t ctx,void **handle) {
-    (void)ctx;
-    if (!handle) return (int32_t)0x80431077; /* HTTP INVALID_VALUE */
-    *handle=(void *)(uintptr_t)(0x100+new_id()); return 0;
-}
 static ABI int32_t http_wait(void *handle,void *events,int32_t max,int64_t timeout) {
     (void)handle; (void)events; (void)max;
     if (timeout>0) { struct timespec t={timeout/1000000,(timeout%1000000)*1000}; nanosleep(&t,NULL); }
@@ -355,8 +334,8 @@ static const RuntimeExport exports[]={
     {"sceSystemServiceParamGetInt",system_param}, {"sceSystemServiceGetStatus",system_status},
     {"sceSystemServiceReceiveEvent",system_event}, {"sceSystemServiceHideSplashScreen",hide_splash},
     {"sceSystemServiceLaunchWebBrowser",launch_browser},
-    {"sceNetInit",net_init}, {"sceNetTerm",net_term}, {"sceNetErrnoLoc",net_errno_loc},
-    {"sceNetPoolCreate",net_pool_create}, {"sceNetPoolDestroy",net_pool_destroy},
+    {"sceNetInit",runtime_offline_net_initialize}, {"sceNetTerm",net_term}, {"sceNetErrnoLoc",net_errno_loc},
+    {"sceNetPoolCreate",runtime_offline_net_pool_create}, {"sceNetPoolDestroy",net_pool_destroy},
     {"sceNetEpollCreate",net_epoll_create}, {"sceNetEpollDestroy",net_epoll_destroy},
     {"sceNetResolverCreate",net_resolver_create}, {"sceNetResolverDestroy",net_resolver_destroy},
     {"sceNetHtons",net_htons}, {"sceNetNtohs",net_ntohs}, {"sceNetHtonl",net_htonl}, {"sceNetNtohl",net_ntohl},
@@ -372,14 +351,15 @@ static const RuntimeExport exports[]={
     {"sceNetCtlGetState",netctl_state}, {"sceNetCtlGetInfo",netctl_info},
     {"sceNetCtlRegisterCallback",netctl_register}, {"sceNetCtlCheckCallback",netctl_check},
     {"sceNetCtlUnregisterCallback",netctl_unregister}, {"sceNetCtlGetNatInfo",netctl_nat},
-    {"sceSslInit",lib_init_id}, {"sceSslTerm",ok_void},
-    {"sceHttpInit",lib_init_id}, {"sceHttpTerm",ok_void},
-    {"sceHttpCreateTemplate",http_object}, {"sceHttpDeleteTemplate",ok_void},
-    {"sceHttpCreateConnectionWithURL",http_object}, {"sceHttpCreateRequestWithURL",http_object},
-    {"sceHttpSendRequest",http_fail}, {"sceHttpCreateEpoll",http_epoll},
-    {"sceHttpSetNonblock",ok_void}, {"sceHttpSetConnectTimeOut",ok_void},
+    {"sceSslInit",runtime_offline_service_create}, {"sceSslTerm",ok_void},
+    {"sceHttpInit",runtime_offline_service_create}, {"sceHttpTerm",ok_void},
+    {"sceHttpCreateTemplate",runtime_offline_service_create}, {"sceHttpDeleteTemplate",ok_void},
+    {"sceHttpCreateConnectionWithURL",runtime_offline_service_create},
+    {"sceHttpCreateRequestWithURL",runtime_offline_service_create},
+    {"sceHttpSendRequest",http_fail}, {"sceHttpCreateEpoll",runtime_offline_http_create_epoll},
+    {"sceHttpSetNonblock",runtime_offline_http_set_nonblock}, {"sceHttpSetConnectTimeOut",ok_void},
     {"sceHttpsEnableOption",ok_void}, {"sceHttpsDisableOption",ok_void},
-    {"sceHttpAddRequestHeader",ok_void}, {"sceHttpSetRequestContentLength",ok_void},
+    {"sceHttpAddRequestHeader",runtime_offline_http_add_header}, {"sceHttpSetRequestContentLength",ok_void},
     {"sceHttpDeleteConnection",ok_void}, {"sceHttpDeleteRequest",ok_void},
     {"sceHttpAbortWaitRequest",ok_void}, {"sceHttpDestroyEpoll",ok_void},
     {"sceHttpSetEpoll",ok_void}, {"sceHttpUnsetEpoll",ok_void}, {"sceHttpWaitRequest",http_wait},
@@ -389,7 +369,8 @@ static const RuntimeExport exports[]={
     {"sceNpRegisterStateCallback",np_register}, {"sceNpUnregisterStateCallback",ok_void},
     {"sceNpRegisterGamePresenceCallback",np_register_void}, {"sceNpRegisterPlusEventCallback",np_register},
     {"sceNpUnregisterPlusEventCallback",ok_void}, {"sceNpCheckCallback",ok_void},
-    {"sceNpSetNpTitleId",ok_void}, {"sceNpNotifyPlusFeature",ok_void}, {"sceNpSetContentRestriction",ok_void},
+    {"sceNpSetNpTitleId",ok_void}, {"sceNpNotifyPlusFeature",ok_void},
+    {"sceNpSetContentRestriction",runtime_np_set_content_restriction},
     {"sceNpCreateAsyncRequest",np_request}, {"sceNpDeleteRequest",ok_void}, {"sceNpAbortRequest",ok_void},
     {"sceNpPollAsync",np_poll}, {"sceNpCheckNpAvailability",np_signed_out},
     {"sceNpGetParentalControlInfo",np_signed_out}, {"sceNpCheckPlus",np_signed_out},
@@ -402,7 +383,7 @@ static const RuntimeExport exports[]={
     {"sceNpLookupAbortRequest",ok_void}, {"sceNpLookupPollAsync",np_poll}, {"sceNpLookupNpId",np_signed_out},
     {"sceNpScoreCreateNpTitleCtx",np_request_ctx}, {"sceNpScoreDeleteNpTitleCtx",ok_void},
     {"sceNpScoreCreateRequest",np_request}, {"sceNpScoreDeleteRequest",ok_void}, {"sceNpScoreAbortRequest",ok_void},
-    {"sceNpWebApiInitialize",lib_init_id}, {"sceNpWebApiTerminate",ok_void},
+    {"sceNpWebApiInitialize",runtime_offline_service_create}, {"sceNpWebApiTerminate",ok_void},
     {"sceNpWebApiCreateContext",np_signed_out},
     {"sceNpWebApiCreateRequest",np_signed_out}, {"sceNpWebApiSendRequest",np_signed_out},
     {"sceNpWebApiDeleteRequest",ok_void}, {"sceNpWebApiAbortRequest",ok_void},
