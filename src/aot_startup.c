@@ -5,6 +5,7 @@
 #include "gpu/platform/gnm/guest_abi.h"
 #include "gpu/platform/videoout/guest_abi.h"
 #include "runtime.h"
+#include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <time.h>
@@ -65,6 +66,7 @@ typedef struct {
     uint64_t stack_base, stack_size, tls_base;
     size_t errno_offset;
     uint64_t pending_import;
+    uint64_t instructions;
     uint64_t args[6];
     int explicit_thread_exit;
     uint64_t thread_result;
@@ -103,7 +105,8 @@ struct Startup {
     CondWaiter *cond_waiters;
     Worker *workers[MAX_WORKERS];
     size_t running_workers, workers_started, workers_finished;
-    uint64_t boot_deadline;
+    uint64_t boot_deadline, boot_instructions;
+    uint64_t slice_left;
     int stopping, worker_failed, worker_frontier, verifying_thread;
     int verifying_once, booting_eboot;
 #ifdef BB_AOT_GPU
@@ -1776,22 +1779,64 @@ static uint32_t run_pending_import(Startup *s, uint64_t deadline) {
     return result;
 }
 
-static uc_err execute_guest(Startup *s, uint64_t pc, uint64_t end) {
-    s->active->pending_aot = 0;
-    s->active->fault_size = 0;
+/* Unicorn's count argument does not expose consumption on early stops. Run
+ * this hook first so an import or AVX handoff consumes exactly one step,
+ * and no other hook runs for the first instruction beyond the slice. */
+static void on_instruction(uc_engine *u, uint64_t address, uint32_t size, void *context) {
+    (void)address;
+    (void)size;
+    uint64_t *left = context;
+    if (*left) --*left;
+    else uc_emu_stop(u);
+}
+
+static void report_frames(const Startup *s) {
+    uint64_t frame = read_reg(s->engine, UC_X86_REG_RBP);
+    for (unsigned depth = 0; depth < 8 && inside(s->active->stack_base, s->active->stack_size, frame, 16); ++depth) {
+        const unsigned char *slot = span(s, frame, 16, 1);
+        if (!slot) break;
+        printf("  guest return %#" PRIx64 "\n", load64(slot + 8));
+        const uint64_t parent = load64(slot);
+        if (parent <= frame) break;
+        frame = parent;
+    }
+}
+
+static uc_err execute_guest_bounded(Startup *s, uint64_t pc, uint64_t end, uint64_t instruction_budget) {
     Execution *exec = s->active;
+    exec->pending_aot = 0;
+    exec->fault_size = 0;
+    exec->instructions = 0;
     const uint64_t deadline = s->booting_eboot ? s->boot_deadline
         : runtime_wait_clock() + UINT64_C(5000000000);
-    const size_t instruction_budget = s->booting_eboot ? 500000000 : 3000000;
-    size_t remaining = instruction_budget;
+    const size_t initial_avx = s->avx_calls;
+    uint64_t last_sample = 0;
     for (;;) {
         const uint64_t now = runtime_wait_clock();
-        if (s->stopping || s->worker_failed || now >= deadline || !remaining) return UC_ERR_RESOURCE;
+        if (s->stopping || s->worker_failed) return UC_ERR_RESOURCE;
         exec->pending_avx = 0;
         if (pc == end) return UC_ERR_OK;
-        const size_t quantum = 100000;
-        const size_t count = s->running_workers && remaining > quantum ? quantum : remaining;
-        const uc_err error = uc_emu_start(s->engine, pc, end, (deadline - now) / 1000 + 1, count);
+        if (now >= deadline) return UC_ERR_RESOURCE;
+        const uint64_t remaining = instruction_budget - exec->instructions;
+        if (!remaining) {
+            if (s->booting_eboot)
+                fprintf(stderr, "Guest %s exhausted its instruction budget (%" PRIu64 " instructions)\n",
+                        exec->worker ? exec->worker->name : "eboot", instruction_budget);
+            return UC_ERR_RESOURCE;
+        }
+        const uint64_t quantum = s->running_workers ? 100000 : 100000000;
+        const uint64_t count = remaining > quantum ? quantum : remaining;
+        /* The gate protects the shared slice counter. Debit the local budget
+         * before a blocking import or a yield can switch the active thread. */
+        s->slice_left = count;
+        const uc_err error = uc_emu_start(s->engine, pc, end, (deadline - now) / 1000 + 1, 0);
+        exec->instructions += count - s->slice_left;
+        if (s->booting_eboot && !exec->worker && exec->instructions - last_sample >= 100000000) {
+            printf("ARM64 eboot progress: %" PRIu64 " instructions, RIP %#" PRIx64 ", %zu AVX handoffs\n",
+                   exec->instructions, read_reg(s->engine, UC_X86_REG_RIP), s->avx_calls - initial_avx);
+            report_frames(s);
+            last_sample = exec->instructions;
+        }
         if (!error && exec->pending_import) {
             const char *name = s->boot->names[exec->pending_import - 1];
             const int32_t initial_errno = load_guest_errno(s);
@@ -1826,21 +1871,21 @@ static uc_err execute_guest(Startup *s, uint64_t pc, uint64_t end) {
                 read_reg(s->engine, UC_X86_REG_RIP) != end) {
                 size_t timed_out = 0;
                 uc_query(s->engine, UC_QUERY_TIMEOUT, &timed_out);
-                if (!timed_out && s->running_workers && count < remaining) {
-                    remaining -= count;
-                    pc = read_reg(s->engine, UC_X86_REG_RIP);
-                    if (schedule_workers(s)) continue;
-                }
-                fprintf(stderr, "Guest execution exhausted its %s budget\n", timed_out ? "time" : "instruction");
-                return UC_ERR_RESOURCE;
+                if (timed_out || s->slice_left) return UC_ERR_RESOURCE;
+                pc = read_reg(s->engine, UC_X86_REG_RIP);
+                if (count < remaining && s->running_workers && !schedule_workers(s)) return UC_ERR_RESOURCE;
+                continue;
             }
             return error;
         }
         const uint64_t rip = read_reg(s->engine, UC_X86_REG_RIP);
         if (!resume_avx(s, rip)) return error ? error : UC_ERR_INSN_INVALID;
-        --remaining;
         pc = read_reg(s->engine, UC_X86_REG_RIP);
     }
+}
+
+static uc_err execute_guest(Startup *s, uint64_t pc, uint64_t end) {
+    return execute_guest_bounded(s, pc, end, s->booting_eboot ? s->boot_instructions : 3000000);
 }
 
 static uc_err call_guest_args(Startup *s, uint64_t pc, const uint64_t args[6]) {
@@ -2084,6 +2129,30 @@ static uint64_t find_import(const Startup *s, const char *name) {
     return 0;
 }
 
+static int verify_instruction_budget(Startup *s) {
+    /* movabs rax, yield; call rax; [host import]; movabs rax, avx; jmp rax;
+       [translated AVX]. The budget must span both engine interruptions. */
+    const uint64_t yield = find_import(s, "T72hz6ffq08#p#J");
+    const uint64_t start = GUEST_FINALIZER + 0x300;
+    const uint64_t avx = AOT_BASE + AOT_AVX_PROBE;
+    const uint64_t end = avx + aot_avx_entries[0].size;
+    const uint64_t sp = BB_AOT_STACK_BASE + STACK_SIZE;
+    const size_t before = s->avx_calls;
+    unsigned char code[] = {0x48,0xb8,0,0,0,0,0,0,0,0,0xff,0xd0,
+                           0x48,0xb8,0,0,0,0,0,0,0,0,0xff,0xe0};
+    store64(code + 2, yield);
+    store64(code + 14, avx);
+    if (!yield || uc_mem_write(s->engine, start, code, sizeof code)) return 0;
+    write_reg(s->engine, UC_X86_REG_RSP, sp);
+    if (execute_guest_bounded(s, start, end, 5) != UC_ERR_RESOURCE || s->main.instructions != 5 ||
+        read_reg(s->engine, UC_X86_REG_RIP) != avx || s->avx_calls != before ||
+        execute_guest_bounded(s, start, end, 6) || s->main.instructions != 6 ||
+        read_reg(s->engine, UC_X86_REG_RIP) != end || s->avx_calls != before + 1 ||
+        read_reg(s->engine, UC_X86_REG_RSP) != sp) return 0;
+    puts("Instruction budget probe verified exact limits across import and AVX handoffs");
+    return 1;
+}
+
 static int verify_system_param_output(Startup *s) {
     const uint64_t entry = find_import(s, "fZo48un7LK4#V#W");
     /* Reject a null output and a write to the read-only import page. */
@@ -2213,17 +2282,8 @@ static void report_stop(const Startup *s, const char *phase, uc_err error) {
                read_reg(s->engine, UC_X86_REG_RCX), read_reg(s->engine, UC_X86_REG_RDX),
                read_reg(s->engine, UC_X86_REG_RSI), read_reg(s->engine, UC_X86_REG_RDI));
     }
-    if (error == UC_ERR_WRITE_UNMAPPED || error == UC_ERR_READ_UNMAPPED || error == UC_ERR_RESOURCE) {
-        uint64_t frame = read_reg(s->engine, UC_X86_REG_RBP);
-        for (unsigned depth = 0; depth < 8 && inside(s->active->stack_base, s->active->stack_size, frame, 16); ++depth) {
-            const unsigned char *slot = span(s, frame, 16, 1);
-            if (!slot) break;
-            printf("  guest return %#" PRIx64 "\n", load64(slot + 8));
-            const uint64_t parent = load64(slot);
-            if (parent <= frame) break;
-            frame = parent;
-        }
-    }
+    if (error == UC_ERR_WRITE_UNMAPPED || error == UC_ERR_READ_UNMAPPED || error == UC_ERR_RESOURCE)
+        report_frames(s);
 }
 
 static void report_worker_contexts(const Startup *s) {
@@ -2240,18 +2300,25 @@ static void report_worker_contexts(const Startup *s) {
     }
 }
 
-int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions, const BbGpuConfig *gpu) {
-    uint64_t boot_seconds = 75;
-    const char *limit = getenv("BB_AOT_BOOT_SECONDS");
-    if (limit) {
-        char *end;
-        boot_seconds = strtoul(limit, &end, 10);
-        if (end == limit || *end || boot_seconds < 1 || boot_seconds > 600) {
-            fputs("BB_AOT_BOOT_SECONDS must be an integer from 1 to 600\n", stderr);
-            return 1;
-        }
+static int startup_limit(const char *name, uint64_t max, uint64_t *value) {
+    const char *limit = getenv(name);
+    if (!limit) return 1;
+    char *end;
+    errno = 0;
+    const uint64_t parsed = strtoull(limit, &end, 10);
+    if (errno || *limit < '0' || *limit > '9' || *end || !parsed || parsed > max) {
+        fprintf(stderr, "%s must be an integer from 1 to %" PRIu64 "\n", name, max);
+        return 0;
     }
-    Startup s = {.boot = boot, .regions = regions, .stack = MAP_FAILED};
+    *value = parsed;
+    return 1;
+}
+
+int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions, const BbGpuConfig *gpu) {
+    uint64_t boot_seconds = 150;
+    Startup s = {.boot = boot, .regions = regions, .stack = MAP_FAILED, .boot_instructions = 2000000000};
+    if (!startup_limit("BB_AOT_BOOT_SECONDS", 600, &boot_seconds) ||
+        !startup_limit("BB_AOT_BOOT_INSTRUCTIONS", UINT64_MAX, &s.boot_instructions)) return 1;
 #ifdef BB_AOT_GPU
     s.gpu_active = gpu != NULL;
 #endif
@@ -2273,9 +2340,10 @@ int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions, const BbGpu
         s.imports[i] = (GuestImport){.kind = import_kind(name), .memory = bb_aot_memory_import(name)};
     }
     s.stack = mmap(NULL, STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    uc_hook import_hook, leaf_hook, fault_hook, once_hook;
+    uc_hook instruction_hook, import_hook, leaf_hook, fault_hook, once_hook;
     if (s.stack == MAP_FAILED || uc_ctl_set_cpu_model(s.engine, UC_CPU_X86_HASWELL) ||
         !map_guest(&s) || !bb_aot_memory_attach(s.engine) ||
+        uc_hook_add(s.engine, &instruction_hook, UC_HOOK_CODE, on_instruction, &s.slice_left, 1, 0) ||
         uc_hook_add(s.engine, &fault_hook, UC_HOOK_MEM_INVALID, on_invalid_memory, &s, 1, 0) ||
         uc_hook_add(s.engine, &once_hook, UC_HOOK_CODE, on_once_return, &s, GUEST_ONCE_RETURN, GUEST_ONCE_RETURN) ||
         uc_hook_add(s.engine, &import_hook, UC_HOOK_CODE, on_import, &s,
@@ -2313,8 +2381,8 @@ int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions, const BbGpu
     if (gpu) bbgpu_register_kernel();
 #endif
     if (!verify_x87(&s) || !verify_finalizers(&s) || !bb_aot_memory_verify(gpu != NULL) ||
-        !verify_sync(&s) || !verify_once(&s) || !verify_avx_handoff(&s) || !verify_threads(&s) ||
-        !verify_system_param_output(&s)) {
+        !verify_sync(&s) || !verify_once(&s) || !verify_avx_handoff(&s) || !verify_instruction_budget(&s) ||
+        !verify_threads(&s) || !verify_system_param_output(&s)) {
         fputs("ARM64 compatibility instruction, callback or memory probe failed\n", stderr);
         goto done;
     }
@@ -2331,6 +2399,8 @@ int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions, const BbGpu
     }
     printf("Translated module tail calls: %zu\n", s.aot_calls);
     printf("Entering eboot on ARM64 at guest RIP %#" PRIx64 "\n", AOT_BASE + boot->entry);
+    printf("ARM64 startup limits: %" PRIu64 " instructions per guest invocation, %" PRIu64 " seconds\n",
+           s.boot_instructions, boot_seconds);
     s.booting_eboot = 1;
     s.boot_deadline = runtime_wait_clock() + boot_seconds * UINT64_C(1000000000);
     const size_t workers_before_eboot = s.workers_started;
@@ -2342,6 +2412,7 @@ int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions, const BbGpu
         report_worker_contexts(&s);
     }
     report_stop(&s, "eboot", err);
+    printf("eboot main thread instructions: %" PRIu64 "\n", s.main.instructions);
 #ifdef BB_AOT_GPU
     for (size_t i = 0; i < BB_GPU_GNM_MAX_COMPUTE_QUEUES; ++i) {
         if (!s.compute_queues[i].dwords || !s.compute_queues[i].signalled) continue;

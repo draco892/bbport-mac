@@ -1,4 +1,4 @@
-"""Startup AVX selection using small synthetic eboot functions."""
+"""ARM64 startup limits and AVX selection using small synthetic eboot functions."""
 from importlib.util import find_spec
 import sys
 import unittest
@@ -11,6 +11,23 @@ sys.path.insert(0, str(ROOT / 'recompiler'))
 
 @unittest.skipUnless(find_spec('capstone') and find_spec('unicorn'), 'requires the CPU audit environment')
 class AotLoaderTests(unittest.TestCase):
+    def test_instruction_limit_is_independent_of_timeout(self):
+        from run_aot_loader import startup_timeout
+
+        self.assertEqual(startup_timeout({}), 175)
+        for value in ('1', '500000000', '5000000000', str((1 << 64) - 1)):
+            with self.subTest(value=value):
+                self.assertEqual(startup_timeout({'BB_AOT_BOOT_SECONDS': '180',
+                                                  'BB_AOT_BOOT_INSTRUCTIONS': value}), 205)
+
+    def test_invalid_startup_limits(self):
+        from run_aot_loader import startup_timeout
+
+        for name, overflow in (('BB_AOT_BOOT_SECONDS', '601'), ('BB_AOT_BOOT_INSTRUCTIONS', str(1 << 64))):
+            for value in ('', '0', '-1', '+1', '1.5', '12ms', ' 5', '1_000', overflow):
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                    startup_timeout({name: value})
+
     def fragments(self, *functions):
         import run_aot_loader as loader
 

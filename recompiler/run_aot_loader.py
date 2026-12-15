@@ -140,9 +140,20 @@ def avx_fragments(game, modules):
     return sites, forced
 
 
+def startup_timeout(env):
+    """Validate native loader limits before building and allow time for setup and shutdown."""
+    for name, maximum in (('BB_AOT_BOOT_SECONDS', 600), ('BB_AOT_BOOT_INSTRUCTIONS', (1 << 64) - 1)):
+        value = env.get(name)
+        if value is not None and (not re.fullmatch('[0-9]+', value) or not 1 <= int(value) <= maximum):
+            raise ValueError(f'{name} must be an integer from 1 to {maximum}')
+    return int(env.get('BB_AOT_BOOT_SECONDS', '150')) + 25
+
+
 def run(game, out, *, startup=False, gpu=False):
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         raise ValueError('use native Python on Apple Silicon')
+    if startup:
+        timeout = startup_timeout(os.environ)
     deps = Path(os.environ.get('BB_DEPS_ARM64', TOP / 'deps-arm64')).resolve()
     sdl = deps / 'lib/libSDL3.dylib'
     if not sdl.is_file() or not (deps / 'include/SDL3/SDL.h').is_file():
@@ -295,9 +306,6 @@ def run(game, out, *, startup=False, gpu=False):
             (folder / name).replace(out / name)
         if startup:
             env = {**os.environ, 'BB_AUDIO': os.environ.get('BB_AUDIO', 'none')}
-            boot_seconds = int(env.get('BB_AOT_BOOT_SECONDS', '75'))
-            if not 1 <= boot_seconds <= 600:
-                raise ValueError('BB_AOT_BOOT_SECONDS must be an integer from 1 to 600')
             if gpu:
                 env.update(BB_GPU_PROCESS=str(gpu_process), BB_GPU_DEPS=str(deps))
             startup_log = out / 'startup.log'
@@ -305,14 +313,17 @@ def run(game, out, *, startup=False, gpu=False):
                 result = subprocess.run([out / binary.name, out / 'boot-linked.bin', '--startup',
                                          '--content-profile', out / 'content.bin', '--app0', game,
                                          '--user', out / 'user', *(['--gpu'] if gpu else [])],
-                                        stdout=stream, stderr=subprocess.STDOUT, timeout=boot_seconds + 25,
+                                        stdout=stream, stderr=subprocess.STDOUT, timeout=timeout,
                                         env=env)
             output = startup_log.read_text(errors='replace')
             print(output, end='')
+            if 'exhausted its instruction budget' in output:
+                raise ValueError(f'ARM64 startup reached BB_AOT_BOOT_INSTRUCTIONS; see {startup_log}')
             checkpoints = ('Module 0 initializer returned 0', 'Module 1 initializer returned 0',
                            'Translated module tail calls: 1', 'Entering eboot on ARM64',
                            'Direct-memory probe verified aliases, protection, unmap and release',
                            'AVX handoff verified',
+                           'Instruction budget probe verified exact limits across import and AVX handoffs',
                            'Startup mutex probe verified self-lock detection and recursive release',
                            'Guest thread probe verified stack, TLS, blocking waits and join',
                            'Guest errno probe verified independent main and worker values',

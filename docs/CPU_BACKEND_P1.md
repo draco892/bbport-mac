@@ -215,9 +215,27 @@ out/cpu-real-tools/bin/python recompiler/run_aot_loader.py \
 
 The script selects the ARM64 GPU artifacts and Vulkan driver and checks that
 the game opens VideoOut, registers three buffers and signals its compute queue.
-The loader uses a 75-second guest startup budget by default. Set
-`BB_AOT_BOOT_SECONDS` to extend it for slow startup traces. The runner
-writes renderer and loader diagnostics to `startup.log` as they arrive.
+The loader uses two independent limits during eboot. Both accept positive
+decimal integers in the environment of either the runner or the binary.
+
+| Variable | Default | Scope |
+| --- | ---: | --- |
+| `BB_AOT_BOOT_SECONDS` | 150 | Shared wall-clock deadline, up to 600 seconds |
+| `BB_AOT_BOOT_INSTRUCTIONS` | 2000000000 | Per guest invocation, including a separate counter for each worker, up to UINT64_MAX |
+
+The loader charges each guest instruction before dispatch. Interrupted slices
+retain their counts across host imports, callbacks, AVX handoffs and worker
+switches. A startup probe runs a sequence containing a thread yield and an
+AOT instruction. Five steps must stop immediately before the AOT instruction
+and six must reach its end. Module initializers and preflight probes retain
+their separate limits of 3,000,000 instructions and five seconds per call.
+
+The runner writes renderer and loader diagnostics to `startup.log`. Main
+thread progress samples include the instruction count, RIP, AVX handoffs
+and guest return addresses. Compare the call stacks across samples to check
+whether repeated calls to the same libc routine are making progress.
+The final main-thread instruction count excludes worker instructions.
+
 On a manual rerun,
 pass `--gpu` to the compiled loader and set `BB_GPU_PROCESS` to the absolute
 path of `bb-gpu` and `BB_GPU_DEPS` to the ARM64 dependency prefix.
@@ -296,7 +314,14 @@ opened VideoOut and registered three display buffers. Later runs passed the
 mutex site and advanced the compute queue during resource initialization.
 After the RIP-relative inserts were registered, the GPU run reached compute
 cursor 168 and exhausted the guest instruction budget at `0x6057101b0`
-in libc. The instruction budget is separate from `BB_AOT_BOOT_SECONDS`.
+in libc. The previous counter omitted partial slices before imports and
+AVX handoffs, so the historical 500-million limit underestimated the work.
+With the corrected counter, a 500-million run stopped earlier at
+`0x6020ed588` with compute cursor 72. The same binary with default limits
+passed the string comparisons in shader initialization and reached
+`VBROADCASTSS` at `0x600c1ef98` after 967,443,335 main-thread steps on
+CUSA03173, with compute cursor 168. A run with a three-billion limit reached
+the same unsupported instruction. Counts can vary with thread scheduling.
 The first presented game frame remains unverified.
 
 The [register-only SIMD/FP increment](CPU_BACKEND_SIMD.md) now passes 53,040,000
