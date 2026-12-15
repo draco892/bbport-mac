@@ -25,8 +25,8 @@ namespace {
 
 std::unique_ptr<Display> display;
 
-constexpr s32 ErrorInvalidValue = s32(0x80290001);
-constexpr s32 ErrorInvalidAddress = s32(0x80290002);
+constexpr s32 ErrorInvalidValue = s32(BB_VIDEOOUT_INVALID_VALUE);
+constexpr s32 ErrorInvalidAddress = s32(BB_VIDEOOUT_INVALID_ADDRESS);
 constexpr s32 ErrorResourceBusy = s32(0x80290009);
 constexpr s32 ErrorInvalidIndex = s32(0x8029000A);
 constexpr s32 ErrorInvalidHandle = s32(0x8029000B);

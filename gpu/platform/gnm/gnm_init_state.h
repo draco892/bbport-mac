@@ -6,6 +6,7 @@
 #pragma once
 
 #include "platform/gnm/gnm_pm4.h"
+#include "platform/gnm/guest_abi.h"
 
 namespace BbGnm::InitState {
 
@@ -15,7 +16,7 @@ using namespace Pm4;
 enum class Generation { Base, Sdk175, Sdk200, Sdk350 };
 
 /// The size of the packets sceGnmDraw/DispatchInitDefaultHardwareState write.
-inline constexpr u32 HwInitWords = 0x100;
+inline constexpr u32 HwInitWords = BB_GPU_GNM_HW_INIT_WORDS;
 
 inline constexpr auto ContextReset = Join(Packet(Op::ContextControl, 0x80000000u, 0x80000000u),
                                           Packet(Op::ClearState, 0u));

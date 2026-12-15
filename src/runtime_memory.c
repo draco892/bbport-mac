@@ -77,6 +77,7 @@ static __thread unsigned exclusive_depth;
  * whose own calls into this file need the lock), before the operation returns to the guest. */
 typedef struct { int op; uintptr_t address; uint64_t size, phys; int kind, prot, type, shared; } MirrorEvent;
 static MirrorHook mirror_hook;
+static MirrorHook cpu_mirror_hook;
 static MirrorEvent *mirror_events; static size_t mirror_count, mirror_capacity;
 static __thread int mirror_queued; /* this thread queued events: it sends them before returning */
 static __thread unsigned read_depth; /* runtime_memory_lock_held */
@@ -303,6 +304,13 @@ static void queue_mirror(int op, uintptr_t address, uint64_t size, uint64_t phys
     __atomic_store_n(&mirror_count,mirror_count+1,__ATOMIC_RELEASE);
     mirror_queued=1;
 }
+/* The CPU engine needs the new mapping before guest execution resumes. The
+ * GPU gets the same guest events via its ordered queue outside the lock. */
+static void mirror_mapping(int op, uintptr_t address, uint64_t size, uint64_t phys,
+                           int kind, int prot, int type, int shared) {
+    if (cpu_mirror_hook && size) cpu_mirror_hook(op,address,size,phys,kind,prot,type,shared);
+    queue_mirror(op,address,size,phys,kind,prot,type,shared);
+}
 /* Outside the lock, by the thread that queued (after another one's send of them, if any, has
  * finished): a guest thread's next GPU submission cannot overtake its own mapping. */
 static void flush_mirror(void) {
@@ -471,8 +479,8 @@ static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t 
     if (vma_insert(vma_index(address),(Vma){address,address+size,kind,prot,type,phys,private_exec})) return NO_MEMORY;
     if (kind==KIND_FLEXIBLE) flexible_bytes+=size;
     if (kind!=KIND_RESERVED) queue_hook(HOOK_MAP,address,size);
-    if (kind!=KIND_RESERVED) queue_mirror(MIRROR_MAP,address,size,phys,kind,prot,type,!private_exec);
-    else queue_mirror(MIRROR_UNMAP,address,size,0,0,0,0,0);
+    if (kind!=KIND_RESERVED) mirror_mapping(MIRROR_MAP,address,size,phys,kind,prot,type,!private_exec);
+    else mirror_mapping(MIRROR_UNMAP,address,size,0,0,0,0,0);
     *inout=mapped;
     return 0;
 }
@@ -595,7 +603,7 @@ static int32_t unmap_locked(uintptr_t start, uint64_t size) {
     }
     drop_range(start,end);
     trap_forget(start,end);
-    queue_mirror(MIRROR_UNMAP,start,end-start,0,0,0,0,0);
+    mirror_mapping(MIRROR_UNMAP,start,end-start,0,0,0,0,0);
     return 0;
 }
 static ABI int32_t direct_unmap(void *address, uint64_t size) {
@@ -705,7 +713,7 @@ static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type
     int error; size_t i=carve(start,end,&error);
     if (error) return NO_MEMORY;
     for (; i<vma_count && vmas[i].start<end; ++i) { vmas[i].prot=prot; if (type>=0) vmas[i].type=type; }
-    queue_mirror(MIRROR_PROTECT,start,end-start,0,0,prot,type,0);
+    mirror_mapping(MIRROR_PROTECT,start,end-start,0,0,prot,type,0);
     queue_hook(HOOK_INVALIDATE,start,end-start);
     ++protects;
     return 0;
@@ -991,6 +999,15 @@ void runtime_memory_set_mirror_hook(MirrorHook hook) {
         if (vmas[i].kind!=KIND_RESERVED)
             queue_mirror(MIRROR_MAP,vmas[i].start,vmas[i].end-vmas[i].start,vmas[i].phys,vmas[i].kind,
                          vmas[i].prot,vmas[i].type,!vmas[i].private_mem);
+    write_unlock();
+}
+void runtime_memory_set_cpu_mirror_hook(MirrorHook hook) {
+    write_lock();
+    cpu_mirror_hook=hook;
+    for (size_t i=0;hook && i<vma_count;++i)
+        if (vmas[i].kind!=KIND_RESERVED)
+            hook(MIRROR_MAP,vmas[i].start,vmas[i].end-vmas[i].start,vmas[i].phys,vmas[i].kind,
+                 vmas[i].prot,vmas[i].type,!vmas[i].private_mem);
     write_unlock();
 }
 /* bbport: the CPU is about to write [address, address+size) without the guest's code doing it

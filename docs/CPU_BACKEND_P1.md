@@ -204,10 +204,29 @@ out/cpu-aot-loader/bb-probe-aot out/cpu-aot-loader/boot-linked.bin --startup \
 
 The binary returns 2 when it reaches an unimplemented import after entering eboot.
 
+On Apple Silicon, add `--gpu` to connect the hybrid loader to the native
+renderer. Use `tools/macos/build_gpu_native.sh` to build the matching
+`bb-gpu` and `libbbgpu.dylib` first.
+
+```sh
+out/cpu-real-tools/bin/python recompiler/run_aot_loader.py \
+  --game-dir asset/CUSA03173 --out out/cpu-aot-loader-gpu --startup --gpu
+```
+
+The script selects the ARM64 GPU artifacts and Vulkan driver and checks that
+the game opens VideoOut, registers three buffers and signals its compute queue.
+The loader uses a 75-second guest startup budget by default. Set
+`BB_AOT_BOOT_SECONDS` to extend it for slow startup traces. The runner
+writes renderer and loader diagnostics to `startup.log` as they arrive.
+On a manual rerun,
+pass `--gpu` to the compiled loader and set `BB_GPU_PROCESS` to the absolute
+path of `bb-gpu` and `BB_GPU_DEPS` to the ARM64 dependency prefix.
+
 The startup executes the original direct-memory allocation and mapping for
 eboot, using the same runtime allocator as the x86 process and mirroring its
-changes into Unicorn. The memory probe covers physical aliases, read-only
-protection, unmap, and direct-memory release. The observed run initializes
+changes into Unicorn. The memory probe covers physical aliases, protection
+changes and queries, unmap, and direct-memory release. It checks that the GPU
+and CPU mapping listeners see the same changes. The observed run initializes
 read-write locks, semaphores and AppContent, sets up thread attributes, and
 starts the guest worker `Core.Logging.BackgroundStrategy`. It initializes
 UserService and CommonDialog, reads the system language and initializes the
@@ -226,7 +245,17 @@ take turns using the shared Unicorn engine and release it during blocking
 waits. Guest affinity and priority are stored as runtime attributes. The
 thread probe checks the guest TLS pointers, stack and handle, waits on a
 semaphore and a condition variable, and checks the value returned by join
-after both a normal return and `scePthreadExit`.
+after both a normal return and `scePthreadExit`. The loader provides a guest
+`__error` cell for each thread and synchronizes it with the native runtime when
+dispatching imports. The thread probe checks that a guest write to the worker's
+cell leaves the main thread's cell intact. It also checks that a failing POSIX
+clock call updates the main thread's guest errno.
+
+The synchronization probe also checks guest error-checking and recursive
+mutex behavior. When a lock wait reaches the startup deadline, the loader
+reports the lock address and the last recorded guest owner.
+Uncontended mutex acquisitions return directly through the guest import stub,
+and import classification is performed once per linked image.
 
 Registered AVX sites are compiled ahead of time from the linked image's
 source modules. The runtime checks their exact bytes, exchanges YMM, RFLAGS
@@ -237,6 +266,38 @@ path also uses AOT handoffs for packed moves, variable blends, `VINSERTF128`,
 `VEXTRACTF128`, and `VPUNPCKLQDQ`. The unpack preserves both source lanes
 when the destination aliases a source, fixing a reproducible guest allocator
 fault in Unicorn.
+The loader also translates the packed integer additions in a game startup
+routine. This preserves the first source operand when Unicorn incorrectly
+reads the old destination, which otherwise corrupts the game's ring indices.
+Several FMOD startup routines use AOT floating-point arithmetic with guest
+MXCSR handling. The AVX probe checks the results of `VSHUFPS`, `VHADDPS`, and
+the memory-source form of `VINSERTF128` across both halves of a YMM register.
+The loader scans eboot function ranges for RIP-relative `VINSERTF128` and
+confirms each candidate at a decoded instruction boundary. It registers
+the 16-byte reads together with the surrounding YMM operations. On CUSA03173,
+this covers 27 insert/store pairs across eight functions, including the
+resource initialization sites at image offsets `0x22032d5` and `0x21ed7b0`.
+The selection tests use synthetic functions and the CPU audit environment.
+
+```sh
+out/cpu-real-tools/bin/python -m unittest discover -s tests -p test_cpu_aot_loader.py -v
+```
+
+The game's texture resource initialization also uses AOT integer SIMD to
+preserve the correct count of entries before allocating the resource table.
+The handoff probe exercises its packed comparison, high-lane move and
+horizontal addition with distinct source and destination values.
+The loader uses the native Gnm driver to register the game's compute queue.
+Both processes access its command ring and read pointer through the shared
+direct-memory pool. The observed run submitted 18 compute command buffers
+and read back cursor 72 after the GPU consumed them. The loader also bridges
+the default hardware state and compute shader command builders. Bloodborne
+opened VideoOut and registered three display buffers. Later runs passed the
+mutex site and advanced the compute queue during resource initialization.
+After the RIP-relative inserts were registered, the GPU run reached compute
+cursor 168 and exhausted the guest instruction budget at `0x6057101b0`
+in libc. The instruction budget is separate from `BB_AOT_BOOT_SECONDS`.
+The first presented game frame remains unverified.
 
 The [register-only SIMD/FP increment](CPU_BACKEND_SIMD.md) now passes 53,040,000
 snapshots per AOT backend with zero differences, plus known-answer and rejection

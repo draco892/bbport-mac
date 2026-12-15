@@ -111,12 +111,6 @@ static ABI int32_t netctl_nat(uint32_t *info) {
 }
 static ABI int32_t ok_void(void) { return 0; }
 static ABI int32_t http_fail(void) { return HTTP_NETWORK; }
-/* Objects are created so setup code proceeds; any transfer fails as unplugged. */
-static ABI int32_t http_wait(void *handle,void *events,int32_t max,int64_t timeout) {
-    (void)handle; (void)events; (void)max;
-    if (timeout>0) { struct timespec t={timeout/1000000,(timeout%1000000)*1000}; nanosleep(&t,NULL); }
-    return 0; /* no events: nothing is in flight */
-}
 
 /* ---- NP (PSN): signed out ---- */
 static ABI int32_t np_state(int32_t user,int32_t *state) {
@@ -362,7 +356,7 @@ static const RuntimeExport exports[]={
     {"sceHttpAddRequestHeader",runtime_offline_http_add_header}, {"sceHttpSetRequestContentLength",ok_void},
     {"sceHttpDeleteConnection",ok_void}, {"sceHttpDeleteRequest",ok_void},
     {"sceHttpAbortWaitRequest",ok_void}, {"sceHttpDestroyEpoll",ok_void},
-    {"sceHttpSetEpoll",ok_void}, {"sceHttpUnsetEpoll",ok_void}, {"sceHttpWaitRequest",http_wait},
+    {"sceHttpSetEpoll",ok_void}, {"sceHttpUnsetEpoll",ok_void}, {"sceHttpWaitRequest",runtime_offline_http_wait},
     {"sceHttpGetStatusCode",http_fail}, {"sceHttpGetResponseContentLength",http_fail},
     {"sceHttpReadData",http_fail},
     {"sceNpGetState",np_state}, {"sceNpGetOnlineId",np_signed_out}, {"sceNpGetNpId",np_signed_out},

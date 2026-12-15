@@ -3,6 +3,7 @@
 #pragma once
 
 #include "common/types.h"
+#include "platform/gnm/guest_abi.h"
 
 namespace BbErr {
 
@@ -29,13 +30,13 @@ inline constexpr int PosixNoMemory = 12; // ENOMEM
 inline constexpr s32 GnmFailure = s32(0x8EEE00FF);
 inline constexpr s32 GnmInvalid = s32(0x80D11000); ///< bad submission arguments
 inline constexpr s32 GnmFlipQueueFull = s32(0x80D11081);
-inline constexpr s32 GnmValidationOff = s32(0x80D13FFF);
+inline constexpr s32 GnmValidationOff = s32(BB_GPU_GNM_VALIDATION_OFF);
 inline constexpr s32 GnmRazorNotLoaded = s32(0x80D15001);
 inline constexpr s32 GnmCaptureFailed = s32(0x80D1500F);
 inline constexpr s32 GnmQueueBadPipe = s32(0x80D17000);
 inline constexpr s32 GnmQueueBadQueue = s32(0x80D17001);
 inline constexpr s32 GnmQueueBadRingSize = s32(0x80D17002);
-inline constexpr s32 GnmQueueBadRingBase = s32(0x80D17003);
-inline constexpr s32 GnmQueueBadReadPtr = s32(0x80D17004);
+inline constexpr s32 GnmQueueBadRingBase = s32(BB_GPU_GNM_QUEUE_BAD_RING_BASE);
+inline constexpr s32 GnmQueueBadReadPtr = s32(BB_GPU_GNM_QUEUE_BAD_READ_PTR);
 
 } // namespace BbErr

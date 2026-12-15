@@ -45,6 +45,8 @@ enum { MIRROR_MAP, MIRROR_UNMAP, MIRROR_PROTECT };
 typedef void (*MirrorHook)(int op, uintptr_t address, uint64_t size, uint64_t phys,
                            int kind, int prot, int type, int shared);
 void runtime_memory_set_mirror_hook(MirrorHook);
+/* CPU mirror callbacks run under the mapping lock and must not re-enter it. */
+void runtime_memory_set_cpu_mirror_hook(MirrorHook);
 /* The CPU is about to write the range outside guest code (a file read): tells the GPU side. */
 void runtime_memory_note_write(uintptr_t address, uint64_t size);
 void runtime_memory_note_cpu_write(uintptr_t address, uint64_t size);
@@ -108,6 +110,7 @@ ABI int32_t runtime_offline_http_set_nonblock(int32_t id, int32_t enabled);
 #define BB_HTTP_INVALID_VALUE ((int32_t)0x80431077)
 ABI int32_t runtime_offline_http_create_epoll(int32_t ctx, void **handle);
 ABI int32_t runtime_offline_http_add_header(int32_t id, const char *name, const char *value, uint32_t mode);
+ABI int32_t runtime_offline_http_wait(void *handle, void *events, int32_t max, int64_t timeout_us);
 /* An import names `nid`: the NID alone decides (the hash of the symbol's name), whatever library
  * letters the game's import carries (pthread_mutex_lock is libScePosix's in one game, libkernel's
  * in another). */

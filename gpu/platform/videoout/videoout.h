@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "platform/videoout/guest_abi.h"
 
 namespace Core::Loader {
 class SymbolsResolver;
@@ -17,7 +18,7 @@ class SymbolsResolver;
 
 namespace BbVideoOut {
 
-inline constexpr std::size_t MaxDisplayBuffers = 16;
+inline constexpr std::size_t MaxDisplayBuffers = BB_VIDEOOUT_MAX_BUFFERS;
 inline constexpr std::size_t MaxDisplayBufferGroups = 4;
 
 enum class PixelFormat : u32 {
@@ -47,6 +48,7 @@ struct BufferAttribute {
     u32 reserved0;
     u64 reserved1;
 };
+static_assert(sizeof(BufferAttribute) == BB_VIDEOOUT_BUFFER_ATTRIBUTE_BYTES);
 
 /// Display buffers registered together share an attribute.
 struct BufferAttributeGroup {
@@ -73,6 +75,7 @@ struct FlipStatus {
     s32 current_buffer = -1;
     u32 reserved1 = 0;
 };
+static_assert(sizeof(FlipStatus) == BB_VIDEOOUT_FLIP_STATUS_BYTES);
 
 /// SceVideoOutResolutionStatus.
 struct ResolutionStatus {

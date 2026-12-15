@@ -40,6 +40,7 @@
 #include "platform/errors.h"
 #include "game_profile.h"
 #include "platform/gnm/gnm.h"
+#include "platform/gnm/guest_abi.h"
 #include "platform/gnm/gnm_init_state.h"
 #include "platform/gnm/gnm_pm4.h"
 #include "platform/interrupts.h"
@@ -59,6 +60,8 @@ extern "C" std::uint64_t runtime_heap_growths(void);
 
 
 namespace BbGnm {
+
+static_assert(BbCp::CommandProcessor::NumComputeRings == BB_GPU_GNM_MAX_COMPUTE_QUEUES);
 
 bool SubmitFxInitZero(u64 address, u32 bytes) {
     // bbport (macOS native GPU process): the queue is bb-gpu's; the commands travel inline, in
@@ -463,7 +466,7 @@ u32 PS4_SYSV_ABI sceGnmGetOffChipTessellationBufferSize() {
 /// The tessellation factor ring: the last 256 MiB of the system-reserved range (0x7'0000'0000,
 /// 4 GiB), where the console driver puts it.
 u64 PS4_SYSV_ABI sceGnmGetTheTessellationFactorRingBufferBaseAddress() {
-    return 0x7'F000'0000ull;
+    return BB_GPU_TESS_FACTOR_RING_BASE;
 }
 
 s32 PS4_SYSV_ABI sceGnmLogicalCuMaskToPhysicalCuMask(s64, s32 logical_cu_mask) {

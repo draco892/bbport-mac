@@ -26,7 +26,7 @@ int main(void) {
         const char *path=i==0 ? "/app0/asset.dcx" : i==1 ? "/hostapp/asset.dcx" : "asset.dcx";
         int fd=(int)do_open(path,0,0); assert(fd>=3);
         char content[8]={0}; assert(do_read(fd,content,6)==6 && !strcmp(content,"modded"));
-        GuestStat info; assert(!do_stat(path,&info) && info.size==6);
+        BbGuestStat info; assert(!do_stat(path,&info) && info.size==6);
         assert(!do_close(fd));
         assert(do_open(path,2,0)==-EROFS);
         assert(do_open(path,0x400,0)==-EROFS);

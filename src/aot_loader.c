@@ -5,6 +5,11 @@
 #include "runtime.h"
 #include "aot_entries.h"
 #include "aot_startup.h"
+#ifdef BB_AOT_GPU
+#include "sfo.h"
+#include <pthread.h>
+#include <stdatomic.h>
+#endif
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -150,12 +155,13 @@ static void tls_region(BbGuestRegions *regions, uint64_t address, uint64_t files
            id, filesz, memsz);
 }
 
-int main(int argc, char **argv) {
-    int startup = 0;
+static int loader_main(int argc, char **argv) {
+    int startup = 0, with_gpu = 0;
     const char *profile = NULL, *app0 = NULL, *user = NULL;
-    if (argc < 2) fail("usage: bb-probe-aot boot-linked.bin [--startup --content-profile file --app0 dir --user dir]");
+    if (argc < 2) fail("usage: bb-probe-aot boot-linked.bin [--startup --content-profile file --app0 dir --user dir [--gpu]]");
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--startup")) startup = 1;
+        else if (!strcmp(argv[i], "--gpu")) with_gpu = 1;
         else if (!strcmp(argv[i], "--content-profile") && i + 1 < argc) profile = argv[++i];
         else if (!strcmp(argv[i], "--app0") && i + 1 < argc) app0 = argv[++i];
         else if (!strcmp(argv[i], "--user") && i + 1 < argc) user = argv[++i];
@@ -163,6 +169,10 @@ int main(int argc, char **argv) {
     }
     if (startup && (!profile || !app0 || !user))
         fail("--startup requires --content-profile, --app0 and --user");
+    if (with_gpu && !startup) fail("--gpu requires --startup");
+#ifndef BB_AOT_GPU
+    if (with_gpu) fail("use run_aot_loader.py --startup --gpu to build the GPU bridge");
+#endif
     if (startup) {
         if (runtime_content_read_profile(profile) != 1) fail("invalid content profile");
         runtime_file_configure(app0, user);
@@ -231,12 +241,89 @@ int main(int argc, char **argv) {
     int32_t (ABI *destroy)(GuestCond **) = (void *)runtime_mutex_resolve("g+PZd2hiacg");
     if (!destroy || destroy(&cond_handle) || cond_handle) fail("condition variable cleanup failed");
     printf("AOT module entry %#" PRIx64 " returned through scePthreadCondInit\n", AOT_OFFSET);
-    if (startup) return bb_aot_startup(&boot, &regions);
+    if (startup) {
+#ifdef BB_AOT_GPU
+        if (with_gpu) {
+            char title[128]="Bloodborne", serial[16]="UNKNOWN", path[4096];
+            uint32_t attributes=0, sdk=0;
+            const int length=snprintf(path,sizeof path,"%s/sce_sys/param.sfo",app0);
+            if (length<0 || (size_t)length>=sizeof path) fail("application path is too long");
+            sfo_value(path,"TITLE",title,sizeof title,NULL);
+            sfo_value(path,"TITLE_ID",serial,sizeof serial,NULL);
+            sfo_value(path,"ATTRIBUTE",NULL,0,&attributes);
+            if (boot.procparam && bb_boot_mapped(boot.segments,boot.segment_count,boot.procparam,20))
+                memcpy(&sdk,boot.image+boot.procparam+16,sizeof sdk);
+            if (setenv("BB_NATIVE_GPU","1",1) || setenv("BB_GUEST_HOOKS","0",1)) fail("cannot configure GPU process");
+            const BbGpuConfig gpu={title,serial,user,sdk,attributes,1920,1080};
+            return bb_aot_startup(&boot, &regions, &gpu);
+        }
+#endif
+        return bb_aot_startup(&boot, &regions, NULL);
+    }
     return 0;
 }
 
-/* Startup waits are bounded by the compatibility engine. */
+#ifdef BB_AOT_GPU
+typedef struct { int argc; char **argv; } LoaderArgs;
+static void *loader_thread(void *argument) {
+    const LoaderArgs *args=argument;
+    exit(loader_main(args->argc,args->argv));
+}
+
+int main(int argc, char **argv) {
+    int gpu=0;
+    for (int i=2;i<argc;++i) {
+        if (!strcmp(argv[i],"--gpu")) gpu=1;
+        else if ((!strcmp(argv[i],"--content-profile") || !strcmp(argv[i],"--app0") ||
+                  !strcmp(argv[i],"--user")) && i+1<argc) ++i;
+    }
+    if (!gpu) return loader_main(argc,argv);
+    setvbuf(stdout,NULL,_IOLBF,0);
+    const LoaderArgs args={argc,argv};
+    pthread_t thread;
+    if (pthread_create(&thread,NULL,loader_thread,(void *)&args)) fail("cannot start ARM64 guest thread");
+    bbgpu_main_thread_loop();
+    return 0;
+}
+
+/* The ARM64 frontend samples CNTVCT in the GPU handshake. */
+uint64_t runtime_tsc_frequency(void) {
+    uint64_t frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    return frequency;
+}
+
+uintptr_t runtime_libc_base; /* Guest libc code is not callable by native pad hooks. */
+volatile int runtime_restarting;
+void runtime_restart(void) {
+    fputs("ARM64 loader: restart from the launch command to apply the new configuration\n",stderr);
+}
+
+static _Atomic uint64_t wait_count[4], wait_ns[4];
+void runtime_sleep_stats(uint64_t *calls,uint64_t *ns) {
+    *calls=atomic_exchange(&wait_count[3],0);
+    *ns=atomic_exchange(&wait_ns[3],0);
+}
+void runtime_wait_report(double frames) {
+    if (frames<=0) return;
+    static const char *names[]={"cond","mutex","sema"};
+    for (size_t i=0;i<sizeof names/sizeof *names;++i) {
+        const uint64_t count=atomic_exchange(&wait_count[i],0), ns=atomic_exchange(&wait_ns[i],0);
+        if (count) printf("ARM64 guest waits per frame (%s) %.1f calls, %.2f ms\n",names[i],count/frames,ns/(frames*1e6));
+    }
+}
+#else
+int main(int argc, char **argv) { return loader_main(argc,argv); }
+#endif
+
 void runtime_wait_note(int kind, uint64_t ns) {
+#ifdef BB_AOT_GPU
+    if ((unsigned)kind < sizeof wait_count/sizeof *wait_count && getenv("BB_FRAME_STATS")) {
+        atomic_fetch_add(&wait_count[kind],1);
+        atomic_fetch_add(&wait_ns[kind],ns);
+    }
+#else
     (void)kind;
     (void)ns;
+#endif
 }

@@ -89,3 +89,12 @@ ABI int32_t runtime_offline_http_add_header(int32_t id, const char *name, const 
     (void)mode;
     return 0;
 }
+
+ABI int32_t runtime_offline_http_wait(void *handle, void *events, int32_t max, int64_t timeout_us) {
+    (void)handle; (void)events; (void)max;
+    if (timeout_us > 0) {
+        const struct timespec delay = {timeout_us / 1000000, (timeout_us % 1000000) * 1000};
+        nanosleep(&delay, NULL);
+    }
+    return 0; /* Offline transfers produce no events. */
+}
