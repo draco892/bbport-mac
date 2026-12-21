@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Measure local PS4 function coverage and compare safe leaves across CPU engines."""
+"""Compare ARM64 lifts and the startup interpreter with the x86-64 oracle."""
 import argparse
 from collections import Counter
-import ctypes
 import hashlib
 import json
-import mmap
 from pathlib import Path
 import platform
 import random
@@ -17,15 +15,17 @@ import tempfile
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 from capstone.x86_const import X86_OP_MEM, X86_OP_REG, X86_REG_RIP, X86_REG_EIP
 import capstone
-import unicorn
-from unicorn import x86_const
 
-from cpu_state import GPR_NAMES, RFLAGS_INDEX, STATE, STATUS_INDEX, c_layout_checks
+from cpu_state import GPR_NAMES, STATE, c_layout_checks
 import gpr_lift
 from run_gpr import make_state, oracle_assembly
+from run_simd import VENDOR, softfloat_inputs
 from state_stack_lift import decode
 
 ROOT = Path(__file__).resolve().parent
+SRC = ROOT.parent / 'src'
+STEP_SOURCES = (ROOT / 'aot_leaf_harness.c', SRC / 'aot_cpu.c', SRC / 'aot_alu.c',
+                SRC / 'aot_vectors.c', ROOT / 'avx_compare.c')
 sys.path.insert(0, str(ROOT.parent / 'scripts'))
 from prepare import parse_self
 
@@ -140,8 +140,8 @@ def function_contract(raw):
 
 
 def select_leaves(data, ranges, disassembler, limit, pinned=()):
-    """Allow only straight-line register operations to reach the x86 oracle."""
-    picks = {'llvm': [], 'unicorn_only': []}
+    """Sample straight-line register operations and track untranslated baseline candidates."""
+    picks = {'llvm': [], 'untranslated': []}
     seen = set()
     pinned = set(pinned)
     ordered = sorted(ranges, key=lambda interval: interval[0] not in pinned) if pinned else ranges
@@ -162,7 +162,7 @@ def select_leaves(data, ranges, disassembler, limit, pinned=()):
             gpr_lift.decode(raw)
             tier = 'llvm'
         except ValueError:
-            tier = 'unicorn_only'
+            tier = 'untranslated'
         if address not in pinned and len(picks[tier]) >= limit:
             continue
         if any(i.mnemonic not in ('mov', 'movabs', 'movsx', 'movsxd', 'movzx', 'lea', 'add', 'sub', 'xor', 'and',
@@ -173,7 +173,7 @@ def select_leaves(data, ranges, disassembler, limit, pinned=()):
                       o.mem.segment or o.mem.base in (X86_REG_RIP, X86_REG_EIP))
                       for o in i.operands) for i in body):
             continue
-        if tier == 'unicorn_only' and any(i.mnemonic not in ('mov', 'movabs', 'lea') for i in body):
+        if tier == 'untranslated' and any(i.mnemonic not in ('mov', 'movabs', 'lea') for i in body):
             continue
         # Exclude moves/LEA involving noninteger registers, e.g. MOV to a segment.
         if any(any(r not in {'eflags', *INTEGER_ALIASES} for r in
@@ -230,7 +230,47 @@ def measure(image, disassembler, sample_count, leaf_count, pinned=()):
     }, select_leaves(payload, ranges, disassembler, leaf_count, pinned)
 
 
+def leaf_metadata(leaves):
+    return {name: {key: value for key, value in item.items() if key != 'code'}
+            | {'byte_count': len(item['code']), 'code_sha256': digest(item['code'])}
+            for name, item in leaves.items()}
+
+
+def oracle_leaf(name, leaf):
+    if leaf['tier'] == 'llvm':
+        return oracle_assembly({name: leaf['code']})
+    # select_leaves restricts this tier to flag-preserving integer MOV and LEA.
+    # Reuse the MOV wrapper since the LLVM decoder cannot parse these bodies.
+    wrapper = oracle_assembly({name: bytes.fromhex('4889c0c3')})
+    marker = '.byte 72,137,192\n'
+    if wrapper.count(marker) != 1:
+        raise ValueError('x86 wrapper template changed')
+    return wrapper.replace(marker, '.byte ' + ','.join(map(str, leaf['code'][:-1])) + '\n')
+
+
+def build_interpreter(directory, leaves):
+    rows = []
+    for leaf in leaves.values():
+        code = leaf['code']
+        defined = gpr_lift.defined_flags(code) if leaf['tier'] == 'llvm' else FLAGS
+        rows.append('{%d, %d, {%s}},' % (len(code) - 1, defined, ','.join(map(str, code[:-1]))))
+    (directory / 'aot_leaves.h').write_text('\n'.join(rows) + '\n')
+    package = Path(capstone.__file__).resolve().parent
+    lib = package / 'lib/libcapstone.dylib'
+    (directory / f'libcapstone.{capstone.cs_version()[0]}.dylib').symlink_to(lib)
+    fp = softfloat_inputs(json.loads((VENDOR / 'manifest.json').read_text()))
+    # SoftFloat's platform.h must precede the host runtime header of the same name.
+    subprocess.run(['xcrun', 'clang', '-arch', 'arm64', '-O2', '-std=gnu11', *fp,
+                    '-I', ROOT, '-I', SRC, '-I', directory, '-I', package / 'include',
+                    *STEP_SOURCES, lib, '-Wl,-rpath,@loader_path', '-o', directory / 'interpreter'],
+                   check=True, capture_output=True, timeout=60)
+
+
 def compare_leaves(leaves, out, input_count, emit_aot=False):
+    """Compare every selected leaf through bb_aot_step, and every liftable one through LLVM."""
+    codes = {name: item['code'] for name, item in leaves.items() if item['tier'] == 'llvm'}
+    if not codes:
+        raise ValueError('no LLVM-compatible leaves')
     rng = random.Random(0xbb109)
     edge = [0, 1, 0x7f, 0x80, 0x7fff, 0x8000, 0x7fffffff, 0x80000000,
             0xffffffff, 0x100000000, 0x7fffffffffffffff, 0x8000000000000000,
@@ -241,14 +281,17 @@ def compare_leaves(leaves, out, input_count, emit_aot=False):
                    rng.getrandbits(12) & FLAGS)
         for i in range(input_count)
     ]
-    names = list(leaves)
-    llvm_names = [name for name in names if leaves[name]['tier'] == 'llvm']
-    if not llvm_names:
-        raise ValueError('no LLVM-compatible leaves')
     commands = []
 
-    def executable(directory, label, arch, codes, source_name, source):
-        macro = '#define GPR_FUNCTIONS(X) ' + ' \\\n'.join(f'X({name})' for name in codes) + '\n'
+    def run(exe, arch, count):
+        proc = subprocess.run(['/usr/bin/arch', '-' + arch, exe], input=b''.join(records),
+                              check=True, capture_output=True, timeout=60)
+        if len(proc.stdout) != input_count * count * STATE.size:
+            raise ValueError(f'incomplete {exe.name} output')
+        return proc.stdout
+
+    def executable(directory, label, arch, names, source_name, source):
+        macro = '#define GPR_FUNCTIONS(X) ' + ' \\\n'.join(f'X({name})' for name in names) + '\n'
         (directory / 'gpr_functions.h').write_text(macro)
         src = directory / source_name
         if source is not None:
@@ -258,29 +301,17 @@ def compare_leaves(leaves, out, input_count, emit_aot=False):
                    '-I', str(directory), str(ROOT / 'gpr_harness.c'), str(src), '-o', str(exe)]
         commands.append([label, 'clang', arch, source_name])
         subprocess.run(command, check=True, capture_output=True, timeout=60)
-        proc = subprocess.run(['/usr/bin/arch', '-' + arch, exe], input=b''.join(records),
-                              check=True, capture_output=True, timeout=60)
-        if len(proc.stdout) != input_count * len(codes) * STATE.size:
-            raise ValueError('incomplete oracle output')
-        return proc.stdout
+        return run(exe, arch, len(names))
 
     with tempfile.TemporaryDirectory(prefix='private-leaf-oracles-', dir=out) as tmp:
         directory = Path(tmp)
         (directory / 'cpu_state_layout.h').write_text(c_layout_checks())
-        native_sources = []
-        for name, leaf in leaves.items():
-            raw = leaf['code']
-            if leaf['tier'] == 'llvm':
-                native_sources.append(oracle_assembly({name: raw}))
-            else:
-                register_mov = bytes.fromhex('4889c0c3')
-                wrapper = oracle_assembly({name: register_mov})
-                marker = '.byte 72,137,192'
-                if wrapper.count(marker) != 1:
-                    raise ValueError('x86 wrapper template changed')
-                native_sources.append(wrapper.replace(marker, '.byte ' + ','.join(map(str, raw[:-1]))))
-        reference = executable(directory, 'original', 'x86_64', names, 'oracle.s', '\n'.join(native_sources))
-        ir = gpr_lift.DECLARATIONS + '\n'.join(gpr_lift.lift(leaves[name]['code'], name) for name in llvm_names)
+        assembly = '\n'.join(oracle_leaf(name, leaf) for name, leaf in leaves.items())
+        reference = executable(directory, 'original', 'x86_64', leaves, 'oracle.s', assembly)
+        build_interpreter(directory, leaves)
+        commands.append(['interpreter', 'clang', 'arm64', STEP_SOURCES[0].name])
+        interpreter = run(directory / 'interpreter', 'arm64', len(leaves))
+        ir = gpr_lift.DECLARATIONS + '\n'.join(gpr_lift.lift(code, name) for name, code in codes.items())
         if emit_aot:
             (directory / 'llvm.ll').write_text(ir)
             obj = directory / 'real-leaves-arm64.o'
@@ -290,106 +321,40 @@ def compare_leaves(leaves, out, input_count, emit_aot=False):
             if architecture != 'arm64':
                 raise ValueError('unexpected object architecture')
             object_bytes = obj.read_bytes()
-            llvm = executable(directory, 'llvm', 'arm64', llvm_names, obj.name, None)
+            llvm = executable(directory, 'llvm', 'arm64', codes, obj.name, None)
         else:
-            llvm = executable(directory, 'llvm', 'arm64', llvm_names, 'llvm.ll', ir)
+            llvm = executable(directory, 'llvm', 'arm64', codes, 'llvm.ll', ir)
 
-    register_ids = [getattr(x86_const, f'UC_X86_REG_{name.upper()}') for name in GPR_NAMES]
     mismatches = []
     matches = Counter()
-    for j, (name, leaf) in enumerate(leaves.items()):
-        raw = leaf['code']
-        arch = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_64)
-        base = 0x100000
-        arch.mem_map(base, 4096, unicorn.UC_PROT_READ | unicorn.UC_PROT_EXEC)
-        arch.mem_write(base, raw[:-1])
-        defined = gpr_lift.defined_flags(raw) if leaf['tier'] == 'llvm' else FLAGS
-        llvm_index = llvm_names.index(name) if name in llvm_names else None
-        for i, record in enumerate(records):
-            state = list(STATE.unpack(record))
-            arch.reg_write_batch(tuple(zip(register_ids, state[:16])))
-            arch.reg_write(x86_const.UC_X86_REG_RFLAGS, 0x202 | (state[RFLAGS_INDEX] & FLAGS))
-            arch.emu_start(base, base + len(raw) - 1, timeout=100_000, count=len(raw))
-            if arch.reg_read(x86_const.UC_X86_REG_RIP) != base + len(raw) - 1:
-                raise RuntimeError('Unicorn did not reach the end of a leaf')
-            state[:16] = arch.reg_read_batch(register_ids)
-            state[RFLAGS_INDEX] = ((state[RFLAGS_INDEX] & ~FLAGS) |
-                                   (arch.reg_read(x86_const.UC_X86_REG_RFLAGS) & defined))
-            state[STATUS_INDEX] = 0
-            offset = (i * len(names) + j) * STATE.size
-            wanted = reference[offset:offset + STATE.size]
-            if STATE.pack(*state) != wanted:
-                mismatches.append({'engine': 'unicorn', 'leaf': name, 'input': i})
+    llvm_offset = 0
+    for i in range(input_count):
+        for j, (name, leaf) in enumerate(leaves.items()):
+            offset = (i * len(leaves) + j) * STATE.size
+            expected = reference[offset:offset + STATE.size]
+            if interpreter[offset:offset + STATE.size] != expected:
+                mismatches.append({'engine': 'interpreter_arm64', 'leaf': name, 'input': i})
             else:
-                matches['unicorn_' + leaf['tier']] += 1
-            if llvm_index is not None:
-                offset = (i * len(llvm_names) + llvm_index) * STATE.size
-                if llvm[offset:offset + STATE.size] != wanted:
+                matches['interpreter_' + leaf['tier']] += 1
+            if name in codes:
+                if llvm[llvm_offset:llvm_offset + STATE.size] != expected:
                     mismatches.append({'engine': 'llvm_arm64', 'leaf': name, 'input': i})
                 else:
                     matches['llvm_arm64'] += 1
+                llvm_offset += STATE.size
     artifact = None
     if emit_aot and not mismatches:
         path = out / 'real-leaves-arm64.o'
         path.write_bytes(object_bytes)
         artifact = {'filename': path.name, 'architecture': architecture,
-                    'sha256': digest(object_bytes), 'symbols': llvm_names}
+                    'sha256': digest(object_bytes), 'symbols': list(codes)}
     return {
         'aot_object': artifact,
         'inputs_per_leaf': input_count, 'matches': dict(matches), 'mismatches': mismatches,
         'native_builds': commands, 'inputs_sha256': digest(b''.join(records)),
         'x86_reference_sha256': digest(reference), 'llvm_results_sha256': digest(llvm),
-        'leaves': {name: {key: value for key, value in item.items() if key != 'code'}
-                   | {'byte_count': len(item['code']), 'code_sha256': digest(item['code'])}
-                   for name, item in leaves.items()},
+        'interpreter_results_sha256': digest(interpreter), 'leaves': leaf_metadata(leaves),
     }
-
-
-def compatibility_probe():
-    """Exercise a host-owned mapping and synchronous CPU faults on native ARM64."""
-    code, data = 0x100000, 0x200000
-    page_size = mmap.PAGESIZE
-    with mmap.mmap(-1, page_size) as backing:
-        pointer = ctypes.addressof(ctypes.c_ubyte.from_buffer(backing))
-        first, second = (unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_64) for _ in range(2))
-        try:
-            for engine in (first, second):
-                engine.mem_map(code, 4096, unicorn.UC_PROT_READ | unicorn.UC_PROT_EXEC)
-                engine.mem_write(code, bytes.fromhex('4887070f0b'))  # XCHG [RDI], RAX; UD2
-                engine.mem_map_ptr(data, page_size, unicorn.UC_PROT_READ | unicorn.UC_PROT_WRITE, pointer)
-                engine.reg_write(x86_const.UC_X86_REG_RDI, data)
-            struct.pack_into('<Q', backing, 0, 7)
-
-            def exchange(engine, value, expected):
-                engine.reg_write(x86_const.UC_X86_REG_RAX, value)
-                engine.emu_start(code, code + 3, timeout=100_000, count=1)
-                if (engine.reg_read(x86_const.UC_X86_REG_RAX) != expected or
-                        struct.unpack_from('<Q', backing)[0] != value):
-                    raise RuntimeError('host-backed memory exchange mismatch')
-
-            exchange(first, 9, 7)
-            exchange(second, 11, 9)
-            second.mem_protect(data, page_size, unicorn.UC_PROT_READ)
-
-            def expect_fault(engine, pc, length, error):
-                try:
-                    engine.emu_start(pc, pc + length, timeout=100_000, count=1)
-                except unicorn.UcError as exc:
-                    if exc.errno == error and engine.reg_read(x86_const.UC_X86_REG_RIP) == pc:
-                        return
-                    raise
-                raise RuntimeError('expected Unicorn fault did not occur')
-
-            expect_fault(second, code, 3, unicorn.UC_ERR_WRITE_PROT)
-            if struct.unpack_from('<Q', backing)[0] != 11:
-                raise RuntimeError('denied exchange changed host memory')
-            expect_fault(first, code + 3, 2, unicorn.UC_ERR_INSN_INVALID)
-            expect_fault(first, 0x300000, 1, unicorn.UC_ERR_FETCH_UNMAPPED)
-        finally:
-            first.mem_unmap(data, page_size)
-            second.mem_unmap(data, page_size)
-    return {'sequential_shared_host_backing': True, 'denied_write_preserves_memory': True,
-            'ud2_precise_rip': True, 'unmapped_fetch_precise_rip': True}
 
 
 def main():
@@ -410,7 +375,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     report_path = out / 'verification.json'
     report = {'status': 'incomplete', 'host': platform.platform(), 'capstone': capstone.__version__,
-              'unicorn': unicorn.__version__, 'machine': platform.machine(), 'images': {}}
+              'reference': 'x86_64_rosetta', 'machine': platform.machine(), 'images': {}}
 
     def save():
         report_path.write_text(json.dumps(report, indent=2) + '\n')
@@ -426,9 +391,14 @@ def main():
                                     (Path(__file__), ROOT / 'state_stack_lift.py', ROOT / 'gpr_lift.py',
                                      ROOT / 'state_memory_lift.py', ROOT / 'simd_lift.py',
                                      ROOT / 'run_gpr.py', ROOT / 'cpu_state.py', ROOT / 'cpu_state.h', ROOT / 'x86_address.py',
-                                     ROOT / 'gpr_harness.c', ROOT.parent / 'scripts' / 'prepare.py')}
+                                     ROOT / 'gpr_harness.c', ROOT.parent / 'scripts' / 'prepare.py',
+                                     *STEP_SOURCES, SRC / 'aot_cpu.h', SRC / 'aot_alu.h',
+                                     ROOT / 'simd_fp.c', VENDOR / 'manifest.json')}
         baseline = json.loads(args.baseline.read_text()) if args.baseline else None
-        previous = (baseline['differential']['leaves'] if baseline else {}).values()
+        # Also accept reports that recorded unlifted leaves separately.
+        previous = list(baseline['differential']['leaves'].values()) if baseline else []
+        if baseline:
+            previous.extend(baseline.get('untranslated_leaves', {}).values())
         leaves = {}
         for i, name in enumerate(IMAGES):
             pinned = {int(item['address'], 16) for item in previous if item['image'] == name}
@@ -446,11 +416,12 @@ def main():
             item = current.get((old['image'], old['address']))
             if item is None or digest(item['code']) != old['code_sha256']:
                 raise ValueError('baseline leaf missing or changed')
+            if old['tier'] == 'llvm' and item['tier'] != 'llvm':
+                raise ValueError('previously verified baseline leaf is no longer translatable')
         report['baseline_leaves_promoted'] = sum(
             old['tier'] != 'llvm' and current[old['image'], old['address']]['tier'] == 'llvm'
             for old in previous
         )
-        report['unicorn_integration_probe'] = compatibility_probe()
         report['differential'] = compare_leaves(leaves, out, args.inputs, args.emit_aot)
         if report['differential']['mismatches']:
             raise RuntimeError('differential mismatch')

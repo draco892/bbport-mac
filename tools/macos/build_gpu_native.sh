@@ -4,6 +4,7 @@
 # when BB_NATIVE_GPU=1 is set; the x86-64 build is unaffected.
 #   BB_ARCH=arm64 bash tools/macos/setup_deps.sh     # once: native libraries into deps-arm64
 #   bash tools/macos/build_gpu_native.sh             # out/gpu-arm64/bb-gpu
+# BB_GPU_BUILD_DIR overrides the build and log directory. Relative paths start at the repo root.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
 DEPS=${BB_DEPS_ARM64:-$PWD/deps-arm64}
@@ -13,7 +14,12 @@ source "$DEPS/env.sh"
 BREW_PREFIX=$( (command -v brew >/dev/null && brew --prefix) || echo /opt/homebrew)
 export PATH="$BREW_PREFIX/bin:$PATH"
 JOBS=$(sysctl -n hw.ncpu)
-mkdir -p out
+build_dir=${BB_GPU_BUILD_DIR:-out/gpu-arm64}
+mkdir -p "$build_dir"
+log_dir=${BB_GPU_BUILD_DIR:-out}
+configure_log="$log_dir/gpu-arm64-configure.log"
+build_log="$log_dir/gpu-arm64-build.log"
+errors="$log_dir/gpu-arm64-errors.txt"
 
 if [[ ! -f gpu/third_party/fsr-vulkan/CMakeLists.txt || ! -f gpu/third_party/imgui/imgui.h ]]; then
     git submodule update --init --recursive
@@ -40,27 +46,31 @@ fi
 echo "FSR-Vulkan: isolated source $fsr_source"
 
 echo "=== GPU library (arm64)"
-cmake -S gpu -B out/gpu-arm64 -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+cmake -S gpu -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_SYSTEM_NAME=Darwin -DCMAKE_SYSTEM_PROCESSOR=arm64 \
     -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
     -DBB_FSR_VULKAN_SOURCE_DIR="$fsr_source" \
-    -DCMAKE_PREFIX_PATH="$DEPS;$BREW_PREFIX" -DBB_LTO=OFF -DBB_PGO=off > out/gpu-arm64-configure.log 2>&1 ||
-    { tail -40 out/gpu-arm64-configure.log >&2; echo "STOP: configure failed (out/gpu-arm64-configure.log)" >&2; exit 1; }
-if ! ninja -C out/gpu-arm64 -k 0 -j "$JOBS" bbgpu bb-gpu > out/gpu-arm64-build.log 2>&1; then
-    grep -A1 -E ': (fatal )?error:' out/gpu-arm64-build.log | grep -v '^--$' | awk '!seen[$0]++' > out/gpu-arm64-errors.txt
-    head -80 out/gpu-arm64-errors.txt >&2
-    echo "STOP: arm64 GPU library build failed: $(grep -cE ': (fatal )?error:' out/gpu-arm64-errors.txt) distinct errors" \
-         "(all in out/gpu-arm64-errors.txt, full log out/gpu-arm64-build.log)" >&2
+    -DCMAKE_PREFIX_PATH="$DEPS;$BREW_PREFIX" -DBB_LTO=OFF -DBB_PGO=off > "$configure_log" 2>&1 ||
+    { tail -40 "$configure_log" >&2; echo "STOP: configure failed ($configure_log)" >&2; exit 1; }
+if ! ninja -C "$build_dir" -k 0 -j "$JOBS" bbgpu bb-gpu > "$build_log" 2>&1; then
+    if ! grep -A1 -E ': (fatal )?error:' "$build_log" | grep -v '^--$' | awk '!seen[$0]++' > "$errors"; then
+        tail -40 "$build_log" >&2
+        echo "STOP: arm64 GPU library build failed ($build_log)" >&2
+        exit 1
+    fi
+    head -80 "$errors" >&2
+    echo "STOP: arm64 GPU library build failed: $(grep -cE ': (fatal )?error:' "$errors") distinct errors" \
+         "(all in $errors, full log $build_log)" >&2
     exit 1
 fi
 # The library takes the runtime's functions from the executable at load time (flat namespace):
 # one missing there would stop bb-gpu before main.
 missing=$(comm -23 \
-    <(nm -m out/gpu-arm64/libbbgpu.dylib | sed -n 's/.* \(_[^ ]*\) (dynamically looked up).*/\1/p' | sort -u) \
-    <(nm -gU out/gpu-arm64/bb-gpu | awk '{print $3}' | sort -u))
+    <(nm -m "$build_dir/libbbgpu.dylib" | sed -n 's/.* \(_[^ ]*\) (dynamically looked up).*/\1/p' | sort -u) \
+    <(nm -gU "$build_dir/bb-gpu" | awk '{print $3}' | sort -u))
 if [[ -n $missing ]]; then
-    echo "error: bb-gpu does not provide what libbbgpu imports from it:" $missing > out/gpu-arm64-errors.txt
+    echo "error: bb-gpu does not provide what libbbgpu imports from it:" $missing > "$errors"
     echo "STOP: bb-gpu does not provide what libbbgpu imports from it:" $missing >&2
     exit 1
 fi
-echo "Built: out/gpu-arm64/bb-gpu ($(lipo -archs out/gpu-arm64/bb-gpu)) and libbbgpu.dylib"
+echo "Built: $build_dir/bb-gpu ($(lipo -archs "$build_dir/bb-gpu")) and libbbgpu.dylib"

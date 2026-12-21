@@ -1,6 +1,8 @@
-"""ARM64 startup limits and AVX selection using small synthetic eboot functions."""
+"""ARM64 differential audit, startup limits and AVX selection with synthetic functions."""
 from importlib.util import find_spec
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -9,7 +11,72 @@ from paths import ROOT
 sys.path.insert(0, str(ROOT / 'recompiler'))
 
 
-@unittest.skipUnless(find_spec('capstone') and find_spec('unicorn'), 'requires the CPU audit environment')
+@unittest.skipUnless(find_spec('capstone'), 'requires Capstone')
+class CpuAuditTests(unittest.TestCase):
+    def test_interpreter_checks_all_leaves_and_llvm_only_the_lifted_subset(self):
+        import audit_real_cpu as audit
+
+        leaves = {
+            'first': dict(tier='llvm', code=bytes.fromhex('4889d8c3')),
+            'lea': dict(tier='untranslated', code=bytes.fromhex('488d040ac3')),
+            'second': dict(tier='llvm', code=bytes.fromhex('4889c1c3')),
+        }
+        # Two inputs with interleaved tiers. Corrupt different engine/leaf/input combinations.
+        def result(*values):
+            output = b''.join(bytes([value]) * audit.STATE.size for value in values)
+            return subprocess.CompletedProcess([], 0, stdout=output)
+
+        results = [None, result(0, 1, 2, 3, 4, 5), None, result(0, 9, 2, 3, 4, 5),
+                   None, result(0, 2, 8, 5)]
+        with tempfile.TemporaryDirectory() as out, patch.object(audit.subprocess, 'run', side_effect=results):
+            report = audit.compare_leaves(leaves, out, 2)
+        self.assertEqual(list(report['leaves']), ['first', 'lea', 'second'])
+        self.assertEqual(report['matches'], {'llvm_arm64': 3, 'interpreter_llvm': 4,
+                                             'interpreter_untranslated': 1})
+        self.assertEqual(report['mismatches'], [
+            {'engine': 'interpreter_arm64', 'leaf': 'lea', 'input': 0},
+            {'engine': 'llvm_arm64', 'leaf': 'first', 'input': 1},
+        ])
+        self.assertNotIn('code', report['leaves']['first'])
+
+    def test_no_liftable_leaves_cannot_pass(self):
+        from audit_real_cpu import compare_leaves
+
+        with self.assertRaisesRegex(ValueError, 'no LLVM-compatible leaves'):
+            compare_leaves({'only': dict(tier='untranslated', code=b'')}, ROOT, 2)
+
+    def test_native_leaf_harness_replays_interleaved_tiers(self):
+        import platform
+        from pathlib import Path
+        import audit_real_cpu as audit
+        from cpu_state import STATUS_INDEX
+
+        if platform.system() != 'Darwin' or platform.machine() != 'arm64':
+            self.skipTest('requires ARM64 macOS')
+        leaves = {
+            'mov': dict(tier='llvm', code=bytes.fromhex('4889d8c3')),          # rax = rbx
+            'lea': dict(tier='untranslated', code=bytes.fromhex('488d040ac3')),  # rax = rdx + rcx
+        }
+        inputs, expected = [], []
+        for i in range(2):
+            registers = [i, 1, 2 + i, 9 + i] + [0] * 12
+            record = audit.make_state(i, registers, audit.FLAGS)
+            inputs.append(record)
+            state = list(audit.STATE.unpack(record))
+            state[STATUS_INDEX] = 0
+            for value in (9 + i, 3 + i):
+                state[0] = value
+                expected.append(audit.STATE.pack(*state))
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / 'cpu_state_layout.h').write_text(audit.c_layout_checks())
+            audit.build_interpreter(directory, leaves)
+            result = subprocess.run([directory / 'interpreter'], input=b''.join(inputs),
+                                    capture_output=True, check=True, timeout=30)
+        self.assertEqual(result.stdout, b''.join(expected))
+
+
+@unittest.skipUnless(find_spec('capstone'), 'requires Capstone')
 class AotLoaderTests(unittest.TestCase):
     def test_instruction_limit_is_independent_of_timeout(self):
         from run_aot_loader import startup_timeout
@@ -38,7 +105,7 @@ class AotLoaderTests(unittest.TestCase):
             offset += len(code)
         with patch.object(loader, 'module', return_value={'elf': image, 'ph': []}), \
              patch.object(loader, 'function_ranges', return_value=(ranges,)):
-            sites, _ = loader.avx_fragments(ROOT, [])
+            sites = loader.avx_fragments(ROOT, [])
         return {at: loader.decode_avx(raw, 0) for at, raw in sites.items() if at < loader.AVX_PROBE}
 
     def test_rip_inserts_and_ymm_stores_in_multiple_functions(self):

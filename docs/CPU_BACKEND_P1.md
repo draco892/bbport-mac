@@ -110,8 +110,8 @@ byte comparison. This is correctness evidence for the stated subset only.
   masked flags, and variable blends. The real eboot startup uses translated VBLENDVPS.
 - [x] Native ARM64 loading of the standard linked image, initial TLS and dispatch
   to one translated module entry with a registered runtime import.
-- [x] Native hybrid startup runs both real module initializers and enters eboot.
-  Unicorn executes uncovered paths, with a verified AOT handoff in libc.
+- [x] Native ARM64 startup runs both real module initializers and enters eboot.
+  LLVM handles registered entries and a local interpreter executes other supported instructions.
 - [x] The ARM64 startup uses the existing direct-memory allocator and mirrors
   mapping, protection and unmapping changes into the CPU engine.
 - [x] The ARM64 startup bridges read-write locks, semaphores, POSIX mutex and
@@ -127,8 +127,8 @@ byte comparison. This is correctness evidence for the stated subset only.
 
 ### Real module differential test
 
-On Apple Silicon with Rosetta, Clang and a native Python environment containing
-Capstone and Unicorn, run from the repository root:
+On Apple Silicon with Rosetta for the x86 reference, Clang and a native Python
+environment containing Capstone, run from the repository root.
 
 ```sh
 out/cpu-real-tools/bin/python recompiler/run_real_nonleaf.py --game-dir asset/CUSA03173
@@ -184,13 +184,25 @@ Pass `--startup` to build and run the hybrid startup probe on the same image:
 out/cpu-real-tools/bin/python recompiler/run_aot_loader.py --game-dir asset/CUSA03173 --startup
 ```
 
-The native executable uses the ARM64 Unicorn static library from the Python
-environment, LibAtrac9 from the source submodule, and SDL3 from the ARM64
-dependency prefix (`deps-arm64` by default, overridable with `BB_DEPS_ARM64`).
+The native executable uses Capstone 5 for decoding, LibAtrac9 from the source
+submodule and SDL3 from the ARM64 dependency prefix (`deps-arm64` by default,
+overridable with `BB_DEPS_ARM64`). Install the macOS ARM64 wheel with
+`out/cpu-real-tools/bin/python -m pip install capstone==5.0.6` if needed.
+The build copies the wheel's versioned dynamic library beside the executable.
+Keep the two files together. The loader builds and runs without Rosetta.
+
+The local interpreter checks guest code permissions and caches decoded
+instructions, rechecking their bytes on reuse. Registered AVX sites and the
+libc tail call use LLVM-generated ARM64 code. Other supported instructions
+execute in C with a separate guest register file per thread. An unsupported
+instruction stops execution and prints the guest RIP and opcode bytes.
+The x87 stack currently uses binary64 precision. The interpreter saves and
+restores the guest control word but does not model all rounding modes or traps.
+
 The startup probe defaults to the silent audio timer. It executes the libc
 and libSceFios2 initializers in link order
 and enters eboot, with one validated AOT tail call during libc initialization.
-Unicorn handles guest control flow, and the host bridge dispatches the supported
+The host bridge dispatches the supported
 imports with checked guest addresses and opaque handle tokens. The probe also
 checks x87 arithmetic and LIFO finalizer callback execution. The boot log is
 `out/cpu-aot-loader/startup.log`. To rerun the startup probe with the compiled
@@ -215,6 +227,30 @@ out/cpu-real-tools/bin/python recompiler/run_aot_loader.py \
 
 The script selects the ARM64 GPU artifacts and Vulkan driver and checks that
 the game opens VideoOut, registers three buffers and signals its compute queue.
+To build the renderer and loader in a fresh directory without launching, run
+the following commands in the repository root. They preserve older builds.
+
+```sh
+mkdir -p out
+build_dir="$(mktemp -d "$PWD/out/cpu-aot-clean.XXXXXX")"
+BB_GPU_BUILD_DIR="$build_dir/gpu" bash tools/macos/build_gpu_native.sh
+BB_GPU_PROCESS="$build_dir/gpu/bb-gpu" out/cpu-real-tools/bin/python recompiler/run_aot_loader.py \
+  --game-dir "$PWD/asset/CUSA03173" --out "$build_dir" --startup --gpu --build-only
+```
+
+In the same shell, run the experimental startup with a private user directory.
+
+```sh
+BB_GPU_PROCESS="$build_dir/gpu/bb-gpu" BB_GPU_DEPS="${BB_DEPS_ARM64:-$PWD/deps-arm64}" BB_AUDIO=none \
+  "$build_dir/bb-probe-aot" "$build_dir/boot-linked.bin" --startup --gpu \
+  --content-profile "$build_dir/content.bin" --app0 "$PWD/asset/CUSA03173" --user "$build_dir/user"
+```
+
+For the native CPU tests without game data, run
+`out/cpu-real-tools/bin/python -m unittest discover -s tests -p 'test_cpu_aot*.py' -v`.
+The separate `audit_real_cpu.py` differential compares all selected leaves
+against the x86 reference under Rosetta and runs LLVM for the translatable subset.
+
 The loader uses two independent limits during eboot. Both accept positive
 decimal integers in the environment of either the runner or the binary.
 
@@ -241,8 +277,9 @@ pass `--gpu` to the compiled loader and set `BB_GPU_PROCESS` to the absolute
 path of `bb-gpu` and `BB_GPU_DEPS` to the ARM64 dependency prefix.
 
 The startup executes the original direct-memory allocation and mapping for
-eboot, using the same runtime allocator as the x86 process and mirroring its
-changes into Unicorn. The memory probe covers physical aliases, protection
+eboot, using the same runtime allocator as the x86 process. CPU accesses check
+the guest permissions of each mapping. Mapping changes invalidate cached
+spans independently of the GPU listener. The memory probe covers physical aliases, protection
 changes and queries, unmap, and direct-memory release. It checks that the GPU
 and CPU mapping listeners see the same changes. The observed run initializes
 read-write locks, semaphores and AppContent, sets up thread attributes, and
@@ -259,7 +296,7 @@ guest paths and buffers.
 
 Each guest worker has a host pthread, an x86 register context, a separate
 guarded guest stack, and a fresh copy of the static TLS templates. The workers
-take turns using the shared Unicorn engine and release it during blocking
+take turns under a shared execution lock and release it during blocking
 waits. Guest affinity and priority are stored as runtime attributes. The
 thread probe checks the guest TLS pointers, stack and handle, waits on a
 semaphore and a condition variable, and checks the value returned by join
@@ -282,11 +319,10 @@ checked guest memory for supported AVX loads and stores. The startup checks
 a synthetic handoff and a real VXORPS site in isolation. The observed eboot
 path also uses AOT handoffs for packed moves, variable blends, `VINSERTF128`,
 `VEXTRACTF128`, and `VPUNPCKLQDQ`. The unpack preserves both source lanes
-when the destination aliases a source, fixing a reproducible guest allocator
-fault in Unicorn.
+when the destination aliases a source, preventing a guest allocator fault.
 The loader also translates the packed integer additions in a game startup
-routine. This preserves the first source operand when Unicorn incorrectly
-reads the old destination, which otherwise corrupts the game's ring indices.
+routine. This preserves the first source operand when the destination and
+source differ and keeps the game's ring indices intact.
 Several FMOD startup routines use AOT floating-point arithmetic with guest
 MXCSR handling. The AVX probe checks the results of `VSHUFPS`, `VHADDPS`, and
 the memory-source form of `VINSERTF128` across both halves of a YMM register.

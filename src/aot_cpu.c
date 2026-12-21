@@ -1,0 +1,292 @@
+/* Checked guest instructions outside the LLVM entry registry. Code is data:
+ * Capstone decodes it and bounded native handlers update the guest state. */
+#include "aot_cpu.h"
+#include "aot_alu.h"
+#include <stdlib.h>
+#include <string.h>
+#include <stdatomic.h>
+
+typedef struct {
+    uint64_t address;
+    cs_x86 x;
+    unsigned id;
+    uint8_t bytes[15], size, vex;
+} Decoded;
+
+enum { CACHE_SIZE = 65536 };
+struct BbDecoder {
+    csh handle;
+    cs_insn *insn;
+    Decoded cache[CACHE_SIZE];
+};
+
+BbDecoder *bb_decoder_create(void) {
+    BbDecoder *d = calloc(1, sizeof *d);
+    if (!d) return NULL;
+    if (cs_open(CS_ARCH_X86, CS_MODE_64, &d->handle) ||
+        cs_option(d->handle, CS_OPT_DETAIL, CS_OPT_ON) || !(d->insn = cs_malloc(d->handle))) {
+        bb_decoder_destroy(d);
+        return NULL;
+    }
+    return d;
+}
+
+void bb_decoder_destroy(BbDecoder *d) {
+    if (!d) return;
+    if (d->insn) cs_free(d->insn, 1);
+    if (d->handle) cs_close(&d->handle);
+    free(d);
+}
+
+const char *bb_step_error(BbStep result) {
+    static const char *const names[] = {"success", "guest read fault", "guest write fault",
+        "unmapped guest code", "unsupported instruction", "guest exception", "execution limit"};
+    return (unsigned)result < sizeof names / sizeof *names ? names[result] : "execution error";
+}
+
+typedef struct { uint8_t index, width, shift; } Register;
+#define GPR(index, q, d, w, b) [X86_REG_##q]={index,64,0}, [X86_REG_##d]={index,32,0}, \
+    [X86_REG_##w]={index,16,0}, [X86_REG_##b]={index,8,0}
+static const Register registers[X86_REG_ENDING] = {
+    GPR(0,RAX,EAX,AX,AL), GPR(1,RCX,ECX,CX,CL), GPR(2,RDX,EDX,DX,DL), GPR(3,RBX,EBX,BX,BL),
+    GPR(4,RSP,ESP,SP,SPL), GPR(5,RBP,EBP,BP,BPL), GPR(6,RSI,ESI,SI,SIL), GPR(7,RDI,EDI,DI,DIL),
+    GPR(8,R8,R8D,R8W,R8B), GPR(9,R9,R9D,R9W,R9B), GPR(10,R10,R10D,R10W,R10B),
+    GPR(11,R11,R11D,R11W,R11B), GPR(12,R12,R12D,R12W,R12B), GPR(13,R13,R13D,R13W,R13B),
+    GPR(14,R14,R14D,R14W,R14B), GPR(15,R15,R15D,R15W,R15B),
+    [X86_REG_AH]={0,8,8}, [X86_REG_CH]={1,8,8}, [X86_REG_DH]={2,8,8}, [X86_REG_BH]={3,8,8},
+};
+#undef GPR
+
+uint64_t bb_aot_get(const BbAotCpu *cpu, x86_reg reg) {
+    if ((unsigned)reg >= X86_REG_ENDING || !registers[reg].width) return 0;
+    const Register r = registers[reg];
+    return (cpu->state.gpr[r.index] >> r.shift) & (UINT64_MAX >> (64 - r.width));
+}
+
+void bb_aot_set(BbAotCpu *cpu, x86_reg reg, uint64_t value) {
+    if ((unsigned)reg >= X86_REG_ENDING || !registers[reg].width) return;
+    const Register r = registers[reg];
+    uint64_t *slot = cpu->state.gpr + r.index;
+    const uint64_t mask = (UINT64_MAX >> (64 - r.width)) << r.shift;
+    *slot = (r.width < 32 ? *slot & ~mask : 0) | ((value << r.shift) & mask);
+}
+
+static uint64_t operand(const BbAotCpu *cpu, const cs_x86_op *op, const unsigned char *mem) {
+    if (op->type == X86_OP_IMM) return (uint64_t)op->imm;
+    if (op->type == X86_OP_REG) return bb_aot_get(cpu, op->reg);
+    uint64_t value = 0;
+    if (mem && op->size <= 8) memcpy(&value, mem, op->size);
+    return value;
+}
+
+static BbStep fault(BbAotCpu *cpu, uint64_t address, int size, int access) {
+    cpu->fault_address = address;
+    cpu->fault_size = size;
+    return access & CS_AC_WRITE ? BB_STEP_WRITE : BB_STEP_READ;
+}
+
+static uint64_t address_of(const BbAotCpu *cpu, const cs_x86 *x, x86_op_mem m, uint64_t next, int lea) {
+    uint64_t addr = m.base == X86_REG_RIP || m.base == X86_REG_EIP ? next : bb_aot_get(cpu, m.base);
+    addr += (uint64_t)m.disp + bb_aot_get(cpu, m.index) * m.scale;
+    if (x->addr_size == 4) addr = (uint32_t)addr;
+    if (!lea && (m.segment == X86_REG_FS || m.segment == X86_REG_GS)) addr += cpu->tls;
+    return addr;
+}
+
+/* One element per step lets REP obey the same deadline and instruction
+ * budget as a guest loop. Validate both spans before committing anything. */
+static BbStep string_step(BbAotCpu *cpu, const cs_x86 *x, uint64_t next, BbAotSpan span, void *ctx) {
+    const unsigned kind = x->opcode[0] & ~1u;
+    const int source = kind == 0xa4 || kind == 0xa6 || kind == 0xac;
+    const int compare = kind == 0xa6 || kind == 0xae;
+    const int repeat = x->prefix[0] == X86_PREFIX_REP || x->prefix[0] == X86_PREFIX_REPNE;
+    const unsigned size = x->operands[0].size;
+    uint64_t *g = cpu->state.gpr;
+    if (!size || size > 8 || x->addr_size != 8 || x->prefix[1]) return BB_STEP_INVALID;
+    if (!repeat || g[1]) {
+        uint64_t value = 0;
+        if (source) {
+            unsigned char *src = span(ctx, g[6], size, CS_AC_READ);
+            if (!src) return fault(cpu, g[6], size, CS_AC_READ);
+            memcpy(&value, src, size);
+        } else value = g[0] & (UINT64_MAX >> (64 - size * 8));
+        if (kind == 0xac) {
+            bb_aot_set(cpu, x->operands[0].reg, value);
+        } else {
+            const int access = compare ? CS_AC_READ : CS_AC_WRITE;
+            unsigned char *dst = span(ctx, g[7], size, access);
+            if (!dst) return fault(cpu, g[7], size, access);
+            if (compare) {
+                uint64_t rhs = 0;
+                memcpy(&rhs, dst, size);
+                bb_aot_compare(cpu, size * 8, value, rhs);
+            } else memcpy(dst, &value, size);
+        }
+        const uint64_t delta = (cpu->state.rflags & 0x400) ? -(uint64_t)size : size;
+        if (kind != 0xac) g[7] += delta;
+        if (source) g[6] += delta;
+        if (repeat && --g[1] && (!compare ||
+                !!(cpu->state.rflags & 0x40) == (x->prefix[0] == X86_PREFIX_REP))) return BB_STEP_OK;
+    }
+    cpu->state.rip = next;
+    return BB_STEP_OK;
+}
+
+/* Capstone's operand access metadata omits writes on some memory forms. */
+static unsigned memory_access(unsigned id, unsigned index, const cs_x86 *x) {
+    if (id == X86_INS_CMPXCHG || id == X86_INS_CMPXCHG8B || id == X86_INS_CMPXCHG16B ||
+        id == X86_INS_XADD || id == X86_INS_XCHG || id == X86_INS_BTS ||
+        id == X86_INS_BTR || id == X86_INS_BTC) return 3;
+    if (index) return 1;
+    if (id == X86_INS_ROL || id == X86_INS_ROR || id == X86_INS_RCL || id == X86_INS_RCR) return 3;
+    if (id == X86_INS_MOV || id == X86_INS_MOVABS || id == X86_INS_MOVNTI || id == X86_INS_MOVBE || id == X86_INS_POP ||
+        (id >= X86_INS_SETAE && id <= X86_INS_SETS && bb_aot_condition(id, 0) >= 0) ||
+        id == X86_INS_FST || id == X86_INS_FSTP || id == X86_INS_FNSTCW || id == X86_INS_STMXCSR ||
+        id == X86_INS_VSTMXCSR || (x->op_count > 1 && x->operands[1].type == X86_OP_REG &&
+        x->operands[1].reg >= X86_REG_XMM0 && x->operands[1].reg <= X86_REG_YMM31)) return 2;
+    return x->operands[index].access ? x->operands[index].access : 1;
+}
+
+static int scalar_register(x86_reg reg) {
+    return (unsigned)reg < X86_REG_ENDING && registers[reg].width;
+}
+
+BbStep bb_aot_step(BbDecoder *d, BbAotCpu *cpu, const unsigned char *code, size_t available,
+                   BbAotSpan span, void *ctx) {
+    const uint64_t pc = cpu->state.rip;
+    Decoded *ins = &d->cache[((pc * UINT64_C(0x9e3779b97f4a7c15)) >> 48)];
+    if (!ins->size || ins->address != pc || available < ins->size || memcmp(ins->bytes, code, ins->size)) {
+        uint64_t at = pc;
+        const unsigned char *p = code;
+        if (!cs_disasm_iter(d->handle, &p, &available, &at, d->insn) ||
+            !d->insn->size || d->insn->size > 15) return BB_STEP_INVALID;
+        ins->address = pc;
+        ins->id = d->insn->id;
+        ins->size = d->insn->size;
+        ins->x = d->insn->detail->x86;
+        ins->vex = ins->x.opcode[0] == 0xc4 || ins->x.opcode[0] == 0xc5;
+        memcpy(ins->bytes, code, ins->size);
+    }
+    const cs_x86 *x = &ins->x;
+    const cs_x86_op *op = x->operands;
+    const unsigned id = ins->id;
+    uint64_t next = pc + ins->size;
+    uint64_t *g = cpu->state.gpr;
+    unsigned char *mem = NULL;
+    int vector = (x->opcode[0] >= 0xd8 && x->opcode[0] <= 0xdf) ||
+                 id == X86_INS_STMXCSR || id == X86_INS_VSTMXCSR;
+    if (id == X86_INS_NOP || id == X86_INS_PAUSE || id == X86_INS_ENDBR64 ||
+        (id >= X86_INS_PREFETCH && id <= X86_INS_PREFETCHWT1)) goto done;
+    if (id == X86_INS_LEA) {
+        if (op[1].type != X86_OP_MEM || !scalar_register(op[0].reg)) return BB_STEP_INVALID;
+        bb_aot_set(cpu, op[0].reg, address_of(cpu, x, op[1].mem, next, 1));
+        goto done;
+    }
+    if ((x->opcode[0] >= 0xa4 && x->opcode[0] <= 0xa7) ||
+        (x->opcode[0] >= 0xaa && x->opcode[0] <= 0xaf))
+        return string_step(cpu, x, next, span, ctx);
+    for (unsigned i = 0; i < x->op_count; ++i) {
+        if (op[i].type == X86_OP_REG && !scalar_register(op[i].reg)) vector = 1;
+        if (op[i].type != X86_OP_MEM) continue;
+        if (mem || !op[i].size) return BB_STEP_INVALID;
+        uint64_t address = address_of(cpu, x, op[i].mem, next, 0);
+        if (id == X86_INS_POP && op[i].mem.base == X86_REG_RSP) address += op[0].size;
+        if ((id == X86_INS_BT || id == X86_INS_BTS || id == X86_INS_BTR || id == X86_INS_BTC) &&
+            op[1].type == X86_OP_REG) {
+            const unsigned shift = 64 - op[1].size * 8;
+            const int64_t bit = (int64_t)(bb_aot_get(cpu, op[1].reg) << shift) >> shift;
+            address += (uint64_t)(bit >> 3) & -(uint64_t)op[i].size;
+        }
+        const unsigned access = memory_access(id, i, x);
+        mem = span(ctx, address, op[i].size, access);
+        if (!mem) return fault(cpu, address, op[i].size, access);
+    }
+    switch (id) {
+    case X86_INS_MOV: case X86_INS_MOVABS: case X86_INS_MOVZX: case X86_INS_MOVSX:
+    case X86_INS_MOVSXD: case X86_INS_MOVNTI: case X86_INS_MOVBE: {
+        if (vector || op[0].size > 8 || op[1].size > 8 || !op[1].size) return BB_STEP_INVALID;
+        uint64_t value = operand(cpu, op+1, mem);
+        if (id == X86_INS_MOVBE) {
+            value = __builtin_bswap64(value) >> (64 - op[1].size * 8);
+        } else if (id == X86_INS_MOVSX || id == X86_INS_MOVSXD) {
+            const unsigned shift = 64 - op[1].size * 8;
+            value = (uint64_t)((int64_t)(value << shift) >> shift);
+        }
+        if (op[0].type == X86_OP_MEM) memcpy(mem, &value, op[0].size);
+        else bb_aot_set(cpu, op[0].reg, value);
+        break;
+    }
+    case X86_INS_JMP: next = operand(cpu, op, mem); break;
+    case X86_INS_CALL: case X86_INS_PUSH: case X86_INS_PUSHFQ: {
+        const unsigned size = id == X86_INS_PUSH && op[0].size == 2 ? 2 : 8;
+        if (vector) return BB_STEP_INVALID;
+        uint64_t value = id == X86_INS_PUSHFQ ? cpu->state.rflags : operand(cpu, op, mem);
+        unsigned char *slot = span(ctx, g[4] - size, size, 2);
+        if (!slot) return fault(cpu, g[4] - size, size, 2);
+        if (id == X86_INS_CALL) {
+            memcpy(slot, &next, size);
+            next = value;
+        } else memcpy(slot, &value, size);
+        g[4] -= size;
+        break;
+    }
+    case X86_INS_RET: case X86_INS_POP: case X86_INS_LEAVE: case X86_INS_POPFQ: {
+        const unsigned size = id == X86_INS_POP && op[0].size == 2 ? 2 : 8;
+        uint64_t sp = id == X86_INS_LEAVE ? g[5] : g[4];
+        unsigned char *slot = span(ctx, sp, size, 1);
+        if (!slot) return fault(cpu, sp, size, 1);
+        uint64_t value = 0;
+        memcpy(&value, slot, size);
+        g[4] = sp + size;
+        if (id == X86_INS_RET) {
+            next = value;
+            if (x->op_count) g[4] += (uint16_t)op->imm;
+        } else if (id == X86_INS_LEAVE) g[5] = value;
+        else if (id == X86_INS_POPFQ) cpu->state.rflags = (value & 0xcd5) | 0x202;
+        else if (op->type == X86_OP_MEM) memcpy(mem, &value, size);
+        else bb_aot_set(cpu, op->reg, value);
+        break;
+    }
+    case X86_INS_LFENCE: case X86_INS_MFENCE: case X86_INS_SFENCE:
+        atomic_thread_fence(memory_order_seq_cst);
+        break;
+    case X86_INS_CPUID: {
+        /* A stable guest profile for library dispatch. Do not select optional
+         * AVX/XSAVE paths based on the capabilities of the host machine. */
+        const uint32_t leaf = (uint32_t)g[0];
+        g[0] = g[1] = g[2] = g[3] = 0;
+        if (leaf == 0) {
+            g[0] = 1;
+            g[3] = 0x68747541; g[2] = 0x69746e65; g[1] = 0x444d4163; /* AuthenticAMD */
+        } else if (leaf == 1) {
+            g[3] = (1u << 16) | (8u << 8);
+            g[2] = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 25) | (1u << 26);
+        } else if (leaf == 0x80000000u) g[0] = 0x80000001u;
+        else if (leaf == 0x80000001u) g[2] = 1u << 29;
+        break;
+    }
+    case X86_INS_RDTSC: case X86_INS_RDTSCP: {
+        uint64_t ticks;
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+        g[0] = (uint32_t)ticks;
+        g[2] = ticks >> 32;
+        if (id == X86_INS_RDTSCP) g[1] = 0;
+        break;
+    }
+    default:
+        if (id >= X86_INS_JAE && id <= X86_INS_JS) {
+            int take = bb_aot_condition(id, cpu->state.rflags);
+            if (id == X86_INS_JRCXZ) take = g[1] == 0;
+            if (id == X86_INS_JECXZ) take = (uint32_t)g[1] == 0;
+            if (take < 0) return BB_STEP_INVALID;
+            if (take) next = (uint64_t)op->imm;
+        } else {
+            BbStep result = vector ? BB_STEP_INVALID : bb_aot_alu(cpu, id, x, mem);
+            if (result == BB_STEP_INVALID && bb_aot_vector(cpu, id, x, mem, ins->vex)) result = BB_STEP_OK;
+            if (result != BB_STEP_OK) return result;
+        }
+    }
+done:
+    cpu->state.rip = next;
+    return BB_STEP_OK;
+}

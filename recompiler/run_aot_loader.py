@@ -9,7 +9,8 @@ import re
 import subprocess
 import sys
 import tempfile
-import unicorn
+import capstone
+import shutil
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 from audit_real_cpu import IMAGES, function_ranges
 
@@ -33,7 +34,7 @@ AVX_PROBE_SITES = (0, 4, 9, 13, AVX_PROBE_HALVES, AVX_PROBE_HALVES + 6, AVX_PROB
                    AVX_PROBE_MIXER, AVX_PROBE_MIXER + 5, AVX_PROBE_MIXER + 9,
                    AVX_PROBE_REDUCTION, AVX_PROBE_REDUCTION + 4, AVX_PROBE_REDUCTION + 8,
                    AVX_PROBE_REDUCTION + 13)
-# Functions containing AVX sites rejected by Unicorn on the observed startup path.
+# Functions containing AVX sites selected for native translation during startup.
 EBOOT_AVX_BLEND_SITES = (0x103279b, 0x2018028, 0x4e1cc1, 0x1a08021, 0x1d28d67)
 EBOOT_AVX_MEMORY_SITES = (0x20b87de, 0x27f70de, 0xd12087, 0xd15ba9, 0xe1623d, 0xe14ad1, 0x27eb47a,
                          0x2194876, 0x216537c, 0x216ebbc, 0x21704c5, 0x21714aa, 0x217164b,
@@ -73,7 +74,6 @@ def ymm_constant_sites(cs, image, ranges):
 def avx_fragments(game, modules):
     # Start with an independent execution fixture and a few real sites per image.
     sites = {AVX_PROBE + offset: decode_avx(AVX_PROBE_CODE, offset).raw for offset in AVX_PROBE_SITES}
-    forced = set()
     cs = Cs(CS_ARCH_X86, CS_MODE_64)
     for path, base in zip(IMAGES, [0, *(int(item['base'], 16) for item in modules)]):
         parsed = module(game / path)
@@ -113,9 +113,6 @@ def avx_fragments(game, modules):
                          fragment.op == 'avx_insert_half')):
                         at = base + instruction.address
                         sites[at] = raw
-                        if (site in EBOOT_AVX_RESOURCE_FP and fragment.op in RESOURCE_FP_SOURCES and
-                            fragment.vector_lhs != fragment.reg):
-                            forced.add(at)
         for address, size, offset in ranges[:2048]:
             if not 4 <= size <= 2048:
                 continue
@@ -137,7 +134,8 @@ def avx_fragments(game, modules):
                     break
             if len(selected) == 4 and len(new_forms) == 3:
                 break
-    return sites, forced
+    # The native dispatcher searches the probe and game ranges separately.
+    return dict(sorted(sites.items(), key=lambda item: (item[0] < AVX_PROBE, item[0])))
 
 
 def startup_timeout(env):
@@ -149,7 +147,7 @@ def startup_timeout(env):
     return int(env.get('BB_AOT_BOOT_SECONDS', '150')) + 25
 
 
-def run(game, out, *, startup=False, gpu=False):
+def run(game, out, *, startup=False, gpu=False, build_only=False):
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         raise ValueError('use native Python on Apple Silicon')
     if startup:
@@ -187,7 +185,7 @@ def run(game, out, *, startup=False, gpu=False):
             'tls_self': {'address': LIMIT - 0x1000, 'parts': ['65488b042500000000c3']},
             'libc_finish': {'address': libc_finish, 'parts': [libc_finish_code.hex()]},
         }
-        fragments, forced_fragments = avx_fragments(game, modules)
+        fragments = avx_fragments(game, modules)
         spec.update({f'avx_{offset:x}': {'address': offset, 'parts': [raw.hex()], 'avx_fragment': True}
                      for offset, raw in fragments.items()})
         # The lifter bounds each module to 128 entries. AVX fragments have no
@@ -217,31 +215,14 @@ def run(game, out, *, startup=False, gpu=False):
             header.append(f'static const unsigned char aot_{label}[] = {{' + ', '.join(map(str, data)) + '};')
         header.extend(f'extern void entry_avx_{offset:x}(BbCpuState *, BbGuestRegions *, BbGuestMemory *);'
                       for offset in fragments)
-        header += ['static const struct { uint64_t offset; uint8_t size, bytes[15], reusable;',
+        header += ['static const struct { uint64_t offset; uint8_t size, bytes[15];',
                    '    uint8_t memory_size, memory_access, scale, rip_relative; int8_t base, index; int64_t displacement;',
                    '    void (*entry)(BbCpuState *, BbGuestRegions *, BbGuestMemory *);',
                    '} aot_avx_entries[] = {']
-        forced_offsets = []
         for offset, raw in fragments.items():
             code_bytes = ', '.join(map(str, raw))
             insn = decode_avx(raw, 0)
-            # Force known incorrect emulation and the verification sites. Other
-            # translations run only when Unicorn reports an invalid instruction.
-            libc_halves = (offset >= int(modules[0]['base'], 16) and
-                           insn.op in ('avx_insert_half', 'avx_extract_half'))
-            if (offset >= AVX_PROBE or offset in forced_fragments or libc_halves or
-                raw == bytes.fromhex('c5 f8 57 c0') or
-                insn.op in ('avx_unpack_low_qwords', 'avx_add_dwords', 'avx_equal_dwords',
-                            'avx_hadd_dwords', 'avx_move_high')):
-                forced_offsets.append(offset)
             memory = insn.memory
-            zero_ymm = (insn.op == 'avx_logic' and insn.amount == 3 and insn.vector_bytes == 32
-                        and memory is None and insn.reg == insn.vector_lhs == insn.vector_rhs)
-            register_mixer = memory is None and insn.op in ('avx_fp', 'avx_shuffle_ps', 'avx_hadd_ps',
-                                                            'avx_insert_half', 'avx_extract_half')
-            reusable = int(zero_ymm or register_mixer or (
-                insn.op in ('avx_load', 'avx_store') and insn.vector_bytes == 32 and memory.base == 4 and memory.index is None
-                and not memory.rip_relative))
             descriptor = '0, 0, 0, 0, -1, -1, 0'
             if memory:
                 lane_operand = insn.scalar or insn.op in ('avx_broadcast', 'avx_insert', 'avx_compare')
@@ -251,16 +232,8 @@ def run(game, out, *, startup=False, gpu=False):
                                                  memory.base if memory.base is not None else -1,
                                                  memory.index if memory.index is not None else -1,
                                                  memory.displacement)))
-            header.append(f'    {{ {offset}, {len(raw)}, {{ {code_bytes} }}, {reusable}, {descriptor}, '
+            header.append(f'    {{ {offset}, {len(raw)}, {{ {code_bytes} }}, {descriptor}, '
                           f'entry_avx_{offset:x} }},')
-        forced_offsets.sort()
-        pages = {}
-        for offset in forced_offsets:
-            pages.setdefault(offset // 4096, []).append(offset)
-        header += ['};',
-                   'static const uint64_t aot_avx_forced[] = {' + ', '.join(map(str, forced_offsets)) + '};',
-                   'static const uint64_t aot_avx_hook_ranges[][2] = {']
-        header.extend(f'    {{ {offsets[0]}, {offsets[-1]} }},' for offsets in pages.values())
         header.append('};')
         (folder / 'aot_entries.h').write_text('\n'.join(header) + '\n')
         atrac_sources = sorted((TOP / 'third_party/LibAtrac9/C/src').glob('*.c'))
@@ -275,13 +248,22 @@ def run(game, out, *, startup=False, gpu=False):
         fp_objects = [folder / source.with_suffix('.o').name for source in fp_inputs
                       if isinstance(source, Path) and source.suffix == '.c']
         binary = folder / 'bb-probe-aot'
-        unicorn_root = Path(unicorn.__file__).resolve().parent
+        capstone_root = Path(capstone.__file__).resolve().parent
+        capstone_lib = capstone_root / 'lib/libcapstone.dylib'
+        if not capstone_lib.is_file() or not (capstone_root / 'include/capstone/capstone.h').is_file():
+            raise ValueError('use the macOS Capstone wheel with bundled headers and library')
+        install_name = subprocess.check_output(['otool', '-D', capstone_lib], text=True).splitlines()[-1]
+        if not re.fullmatch(r'@rpath/libcapstone(?:\.[0-9]+)*\.dylib', install_name):
+            raise ValueError(f'unsupported Capstone install name: {install_name}')
+        decoder_library = Path(install_name).name
+        shutil.copy2(capstone_lib, folder / decoder_library)
         subprocess.run(['clang', '-arch', 'arm64', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror',
                         '-Wno-ignored-attributes', '-DBB_LOW_HEAP_IMPL', '-I', TOP, '-I', TOP / 'src',
-                        '-I', unicorn_root / 'include',
+                        '-I', capstone_root / 'include',
                         '-I', ROOT, '-I', folder, '-I', deps / 'include',
                         TOP / 'src/aot_loader.c', TOP / 'src/boot_image.c',
                         TOP / 'src/aot_startup.c', TOP / 'src/aot_memory.c', ROOT / 'state_regions.c',
+                        TOP / 'src/aot_cpu.c', TOP / 'src/aot_alu.c', TOP / 'src/aot_vectors.c',
                         ROOT / 'avx_compare.c',
                         *fp_objects,
                         TOP / 'src/runtime_mutex.c', TOP / 'src/runtime_thread.c', TOP / 'src/runtime_rwlock.c',
@@ -291,19 +273,23 @@ def run(game, out, *, startup=False, gpu=False):
                         TOP / 'src/runtime_startup_services.c', TOP / 'src/runtime_signal.c',
                         TOP / 'src/runtime_ajm.c', TOP / 'src/runtime_audio.c', *atrac_objects,
                         TOP / 'src/runtime_memory.c', TOP / 'src/runtime_imports.c',
-                        *translated, unicorn_root / 'lib/libunicorn.a', sdl,
+                        *translated, folder / decoder_library, '-Wl,-rpath,@loader_path', sdl,
                         *gpu_inputs,
                         '-Wl,-rpath,' + str(sdl.parent), '-lm',
                         '-o', binary], check=True, timeout=60)
         arch = subprocess.check_output(['lipo', '-archs', binary], text=True, timeout=60).strip()
         if arch != 'arm64':
             raise ValueError('loader is not a thin ARM64 executable')
-        result = subprocess.run([binary, folder / 'boot-linked.bin'], check=True,
-                                capture_output=True, text=True, timeout=60)
-        (out / 'loader.log').write_text(result.stdout)
-        print(result.stdout, end='')
-        for name in ('bb-probe-aot', 'boot-linked.bin', *(['content.bin'] if startup else [])):
+        if not build_only:
+            result = subprocess.run([binary, folder / 'boot-linked.bin'], check=True,
+                                    capture_output=True, text=True, timeout=60)
+            (out / 'loader.log').write_text(result.stdout)
+            print(result.stdout, end='')
+        for name in (decoder_library, 'bb-probe-aot', 'boot-linked.bin', *(['content.bin'] if startup else [])):
             (folder / name).replace(out / name)
+        if build_only:
+            print(f'Built native ARM64 loader in {out}')
+            return
         if startup:
             env = {**os.environ, 'BB_AUDIO': os.environ.get('BB_AUDIO', 'none')}
             if gpu:
@@ -355,11 +341,12 @@ def main():
     parser.add_argument('--out', type=Path, default=TOP / 'out/cpu-aot-loader')
     parser.add_argument('--startup', action='store_true', help='execute module initializers and enter eboot')
     parser.add_argument('--gpu', action='store_true', help='enable the native GPU process during startup')
+    parser.add_argument('--build-only', action='store_true', help='prepare the image and compile without launching')
     args = parser.parse_args()
     if args.gpu and not args.startup:
         parser.error('--gpu requires --startup')
     try:
-        run(args.game_dir.resolve(), args.out.resolve(), startup=args.startup, gpu=args.gpu)
+        run(args.game_dir.resolve(), args.out.resolve(), startup=args.startup, gpu=args.gpu, build_only=args.build_only)
     except subprocess.CalledProcessError as error:
         parser.exit(1, f'{error}\n{error.stdout or ""}{error.stderr or ""}')
     except (ValueError, OSError, subprocess.TimeoutExpired) as error:

@@ -1,8 +1,9 @@
-/* Maps the native runtime's PS4 memory into the x86 guest engine. */
+/* Direct and flexible memory share the runtime's reserved guest address range. */
 #include "aot_memory.h"
 #include "direct_memory_limits.h"
 #include "runtime.h"
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <sys/mman.h>
 
@@ -10,9 +11,9 @@ enum { GUEST_PAGE = 16384 };
 #define ARENA_SIZE (UINT64_C(16) << 30)
 #define INVALID UINT32_C(0x80020016)
 
-static uc_engine *guest;
 static void *arena;
-static uc_err mirror_error;
+static _Atomic int mirror_error;
+static _Atomic uint64_t mapping_generation;
 
 BbMemoryImport bb_aot_memory_import(const char *name) {
     static const struct { const char *symbol; BbMemoryImport op; } exports[] = {
@@ -35,41 +36,25 @@ BbMemoryImport bb_aot_memory_import(const char *name) {
     return BB_MEMORY_NONE;
 }
 
-static uint32_t guest_rights(int prot) {
-    return ((prot & 1) ? UC_PROT_READ : 0) | ((prot & 2) ? UC_PROT_WRITE : 0) |
-           ((prot & 4) ? UC_PROT_EXEC : 0);
+static int in_arena(uint64_t address, uint64_t size) {
+    const uint64_t offset = address - (uintptr_t)arena;
+    return arena && offset < ARENA_SIZE && size <= ARENA_SIZE - offset;
 }
 
-static uc_err forget(uint64_t address, uint64_t size) {
-    uc_mem_region *regions = NULL;
-    uint32_t count = 0;
-    uc_err err = uc_mem_regions(guest, &regions, &count);
-    const uint64_t end = address + size;
-    for (uint32_t i = 0; !err && i < count; ++i) {
-        const uint64_t first = regions[i].begin > address ? regions[i].begin : address;
-        const uint64_t last = regions[i].end < end - 1 ? regions[i].end : end - 1;
-        if (first <= last) err = uc_mem_unmap(guest, first, last - first + 1);
-    }
-    uc_free(regions);
-    return err;
-}
-
+/* Runs under the mapping lock. Invalidate cached spans before guest execution
+ * resumes, leaving the GPU's separate mapping listener intact. */
 static void on_mapping(int op, uintptr_t address, uint64_t size, uint64_t phys,
                        int kind, int prot, int type, int shared) {
-    (void)phys; (void)kind; (void)type; (void)shared;
-    if (mirror_error) return;
-    if (op == MIRROR_PROTECT) {
-        mirror_error = uc_mem_protect(guest, address, size, guest_rights(prot));
-    } else {
-        mirror_error = forget(address, size);
-        if (!mirror_error && op == MIRROR_MAP)
-            mirror_error = uc_mem_map_ptr(guest, address, size, guest_rights(prot), (void *)address);
+    (void)op; (void)phys; (void)kind; (void)prot; (void)type; (void)shared;
+    if (!in_arena(address, size)) {
+        fprintf(stderr, "ARM64 memory mapping outside guest arena at %#" PRIxPTR "\n", address);
+        atomic_store(&mirror_error, 1);
     }
-    if (mirror_error)
-        fprintf(stderr, "ARM64 memory mirror at %#" PRIxPTR ": %s\n", address, uc_strerror(mirror_error));
+    atomic_fetch_add_explicit(&mapping_generation, 1, memory_order_release);
 }
 
-int bb_aot_memory_attach(uc_engine *engine) {
+int bb_aot_memory_attach(void) {
+    if (arena) return 0;
     void *region = mmap((void *)(uintptr_t)BB_USER_MIN, ARENA_SIZE, PROT_NONE,
                         MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (region == MAP_FAILED) return 0;
@@ -78,9 +63,8 @@ int bb_aot_memory_attach(uc_engine *engine) {
         return 0;
     }
     arena = region;
-    guest = engine;
     runtime_memory_set_cpu_mirror_hook(on_mapping);
-    return !mirror_error;
+    return !bb_aot_memory_failed();
 }
 
 void bb_aot_memory_detach(void) {
@@ -88,17 +72,33 @@ void bb_aot_memory_detach(void) {
     runtime_memory_set_cpu_mirror_hook(NULL);
     munmap(arena, ARENA_SIZE);
     arena = NULL;
-    guest = NULL;
 }
 
-int bb_aot_memory_failed(void) { return mirror_error != UC_ERR_OK; }
+int bb_aot_memory_failed(void) { return atomic_load_explicit(&mirror_error, memory_order_relaxed); }
 
 unsigned char *bb_aot_memory_span(uint64_t address, uint64_t size, uint64_t access) {
-    int prot, type;
-    uintptr_t end;
-    if (!runtime_memory_vma_info(address, &prot, &type, &end) ||
-        (guest_rights(prot) & access) != access || size > end - address)
-        return NULL;
+    /* Host mappings can be more permissive for the GPU. Use guest CPU rights
+     * from the runtime, including for accesses crossing adjacent mappings. */
+    static _Thread_local struct {
+        uint64_t generation, first, end, rights;
+    } cached;
+    const uint64_t cpu_rights = BB_AOT_MEM_READ | BB_AOT_MEM_WRITE | BB_AOT_MEM_EXEC;
+    if (!access || (access & ~cpu_rights) || !in_arena(address, size) || bb_aot_memory_failed()) return NULL;
+    const uint64_t generation = atomic_load_explicit(&mapping_generation, memory_order_acquire);
+    uint64_t at = address;
+    do {
+        if (cached.generation != generation || at < cached.first || at >= cached.end) {
+            int prot, type;
+            uintptr_t end;
+            if (!runtime_memory_vma_info(at, &prot, &type, &end) || end <= at) return NULL;
+            cached.first = at;
+            cached.end = end;
+            cached.rights = (uint64_t)prot & cpu_rights;
+            cached.generation = generation;
+        }
+        if ((cached.rights & access) != access) return NULL;
+        at = cached.end;
+    } while (at < address + size);
     return (unsigned char *)(uintptr_t)address;
 }
 
@@ -128,11 +128,7 @@ uint64_t bb_aot_memory_call(BbMemoryImport op, const char *name, const uint64_t 
         if (a[0] > size || a[1] > size - a[0]) return INVALID;
         return (uint32_t)((int32_t (ABI *)(uint64_t, uint64_t))fn)(a[0], a[1]);
     }
-    if (op == BB_MEMORY_UNMAP || op == BB_MEMORY_PROTECT) {
-        const uint64_t start = (uintptr_t)arena;
-        if (a[0] < start || a[0] >= start + ARENA_SIZE || a[1] > start + ARENA_SIZE - a[0])
-            return INVALID;
-    }
+    if ((op == BB_MEMORY_UNMAP || op == BB_MEMORY_PROTECT) && !in_arena(a[0], a[1])) return INVALID;
     if (op == BB_MEMORY_UNMAP) return (uint32_t)((int32_t (ABI *)(void *, uint64_t))fn)((void *)a[0], a[1]);
     if (op == BB_MEMORY_PROTECT)
         return (uint32_t)((int32_t (ABI *)(const void *, uint64_t, int))fn)((void *)a[0], a[1], (int)a[2]);
@@ -192,15 +188,23 @@ static int verify_aliases(void) {
     mapping[0] = 2;
     if (bb_aot_memory_call(BB_DIRECT_MAP, "L-Q3LEjIbgA#p#J", mapping, fixture_span, slots)) return 0;
     const uint64_t marker = UINT64_C(0xa87364ca1234f9bc);
-    unsigned char *first = bb_aot_memory_span(slots[1], sizeof marker, 2);
+    unsigned char *first = bb_aot_memory_span(slots[1], sizeof marker, BB_AOT_MEM_WRITE);
     uint64_t value = 0;
-    if (!first) return 0;
+    if (!first || slots[1] == slots[2] || bb_aot_memory_span(slots[1], sizeof marker, BB_AOT_MEM_EXEC) ||
+        bb_aot_memory_span(slots[1], UINT64_MAX, BB_AOT_MEM_READ)) return 0;
     memcpy(first, &marker, sizeof marker);
-    if (uc_mem_read(guest, slots[2], &value, sizeof value) || value != marker) return 0;
+    const unsigned char *second = bb_aot_memory_span(slots[2], sizeof value, BB_AOT_MEM_READ);
+    if (!second) return 0;
+    memcpy(&value, second, sizeof value);
+    if (value != marker) return 0;
     const uint64_t protect[6] = {slots[2], GUEST_PAGE, 1};
     if (bb_aot_memory_call(BB_MEMORY_PROTECT, "vSMAm3cxYTY#p#J", protect, fixture_span, slots) ||
-        bb_aot_memory_span(slots[2], sizeof marker, 2) || !bb_aot_memory_span(slots[2], sizeof marker, 1))
+        bb_aot_memory_span(slots[2], sizeof marker, BB_AOT_MEM_WRITE) ||
+        !bb_aot_memory_span(slots[2], sizeof marker, BB_AOT_MEM_READ))
         return 0;
+    if (slots[1] + GUEST_PAGE == slots[2] &&
+        (!bb_aot_memory_span(slots[2] - 1, 2, BB_AOT_MEM_READ) ||
+         bb_aot_memory_span(slots[2] - 1, 2, BB_AOT_MEM_WRITE))) return 0;
     const uint64_t query[6] = {slots[2], 1, 2, 3};
     uint64_t bounds[4] = {0};
     if (bb_aot_memory_call(BB_MEMORY_QUERY_PROTECTION, "WFcfL2lzido#p#J", query, fixture_span, bounds) ||
@@ -208,14 +212,14 @@ static int verify_aliases(void) {
         return 0;
     const uint64_t unmap[6] = {slots[1], GUEST_PAGE};
     if (bb_aot_memory_call(BB_MEMORY_UNMAP, "cQke9UuBQOk#p#J", unmap, fixture_span, slots) ||
-        uc_mem_read(guest, slots[1], &value, sizeof value) != UC_ERR_READ_UNMAPPED)
+        bb_aot_memory_span(slots[1], sizeof value, BB_AOT_MEM_READ) ||
+        !bb_aot_memory_span(slots[2], sizeof value, BB_AOT_MEM_READ))
         return 0;
     const uint64_t release[6] = {phys, GUEST_PAGE};
     if (bb_aot_memory_call(BB_DIRECT_RELEASE, "MBuItvba6z8#p#J", release, fixture_span, slots) ||
-        uc_mem_read(guest, slots[2], &value, sizeof value) != UC_ERR_READ_UNMAPPED)
+        bb_aot_memory_span(slots[2], sizeof value, BB_AOT_MEM_READ))
         return 0;
-    if (mirror_error) return 0;
-    return 1;
+    return !bb_aot_memory_failed();
 }
 
 static unsigned gpu_probe_events[3];
