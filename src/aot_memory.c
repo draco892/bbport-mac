@@ -55,14 +55,8 @@ static void on_mapping(int op, uintptr_t address, uint64_t size, uint64_t phys,
 
 int bb_aot_memory_attach(void) {
     if (arena) return 0;
-    void *region = mmap((void *)(uintptr_t)BB_USER_MIN, ARENA_SIZE, PROT_NONE,
-                        MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-    if (region == MAP_FAILED) return 0;
-    if (runtime_memory_set_guest_arena((uintptr_t)region, ARENA_SIZE)) {
-        munmap(region, ARENA_SIZE);
-        return 0;
-    }
-    arena = region;
+    arena = runtime_memory_reserve_guest_arena(ARENA_SIZE);
+    if (!arena) return 0;
     runtime_memory_set_cpu_mirror_hook(on_mapping);
     return !bb_aot_memory_failed();
 }

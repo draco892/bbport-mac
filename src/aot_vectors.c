@@ -8,6 +8,7 @@
 uint32_t bb_fp32(uint32_t, uint32_t, int, uint32_t *);
 uint64_t bb_fp64(uint64_t, uint64_t, int, uint32_t *);
 uint64_t bb_avx_compare(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t *);
+uint64_t bb_avx_predicate(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t *);
 
 typedef union {
     uint8_t u8[32];
@@ -180,16 +181,6 @@ static uint64_t to_integer(double value, unsigned bytes, int truncate, uint32_t 
     return (uint64_t)(int64_t)v;
 }
 
-/* Each mask selects a subset of equal, less, greater, unordered. Predicates
- * 16..31 repeat the first sixteen with the signaling behavior inverted. */
-static int comparison(uint64_t a, uint64_t b, unsigned width, unsigned predicate, uint32_t *mxcsr) {
-    static const unsigned masks[] = {1, 2, 3, 8, 14, 13, 12, 7, 9, 10, 11, 0, 6, 5, 4, 15};
-    const int signaling = ((0x6666u >> (predicate & 15)) & 1) ^ (predicate >> 4);
-    const uint64_t flags = bb_avx_compare(a, b, width, signaling, mxcsr);
-    const unsigned bit = flags == 0x45 ? 8 : flags == 0x40 ? 1 : flags ? 2 : 4;
-    return (masks[predicate & 15] & bit) != 0;
-}
-
 #define SIMD(op) case X86_INS_##op: case X86_INS_V##op
 #define FP_CASES(op, number) \
     SIMD(op##PS): fp = number; break; \
@@ -213,13 +204,6 @@ static int floating(unsigned id, const cs_x86 *x, const Vector *a, const Vector 
     FP_CASES(MAX, MAXIMUM);
     FP_CASES(ROUND, ROUND);
     FP_CASES(CMP, COMPARE);
-    case X86_INS_VCMP: {
-        const unsigned pp = x->opcode[x->opcode[0] == 0xc4 ? 2 : 1] & 3;
-        scalar = pp >> 1;
-        wide = pp & 1;
-        fp = COMPARE;
-        break;
-    }
     default: return 0;
     }
     if ((*mxcsr & 0x1f80) != 0x1f80) return 0;
@@ -232,7 +216,7 @@ static int floating(unsigned id, const cs_x86 *x, const Vector *a, const Vector 
         const uint64_t rhs = wide ? b->u64[i] : b->u32[i];
         uint64_t value;
         if (fp == COMPARE) {
-            value = comparison(lhs, rhs, wide ? 64 : 32, pred, mxcsr) ? UINT64_MAX : 0;
+            value = bb_avx_predicate(lhs, rhs, wide ? 64 : 32, pred, mxcsr);
         } else if (fp == MINIMUM || fp == MAXIMUM) {
             const uint64_t flags = bb_avx_compare(lhs, rhs, wide ? 64 : 32, 1, mxcsr);
             value = flags == (fp == MINIMUM ? 1u : 0u) ? lhs : rhs;
@@ -461,6 +445,30 @@ int bb_aot_vector(BbAotCpu *cpu, unsigned id, const cs_x86 *x, unsigned char *me
         for (unsigned i = 0; i < n; ++i)
             r.u8[i] = mask.u8[i | (lane-1)] & 0x80 ? b.u8[i] : a.u8[i];
         break;
+    SIMD(PACKSSWB): SIMD(PACKUSWB): SIMD(PACKSSDW): SIMD(PACKUSDW): {
+        /* PACKUS also takes signed input. Each 128-bit half of a YMM
+         * result contains the narrowed lanes of A followed by those of B. */
+        const int to_bytes = id == X86_INS_PACKSSWB || id == X86_INS_VPACKSSWB ||
+                             id == X86_INS_PACKUSWB || id == X86_INS_VPACKUSWB;
+        const int to_unsigned = id == X86_INS_PACKUSWB || id == X86_INS_VPACKUSWB ||
+                                id == X86_INS_PACKUSDW || id == X86_INS_VPACKUSDW;
+        const int32_t lo = to_unsigned ? 0 : (to_bytes ? INT8_MIN : INT16_MIN);
+        const int32_t hi = to_unsigned ? (to_bytes ? UINT8_MAX : UINT16_MAX)
+                                       : (to_bytes ? INT8_MAX : INT16_MAX);
+        const unsigned lanes = to_bytes ? 8 : 4;
+        for (unsigned j = 0; j < n / 16; ++j) {
+            for (unsigned i = 0; i < 2 * lanes; ++i) {
+                const Vector *v = i < lanes ? &a : &b;
+                const unsigned src_idx = j * lanes + i % lanes;
+                const unsigned dst_idx = j * 2 * lanes + i;
+                const int32_t value = to_bytes ? v->i16[src_idx] : v->i32[src_idx];
+                const int32_t packed = value < lo ? lo : value > hi ? hi : value;
+                if (to_bytes) r.u8[dst_idx] = (uint8_t)packed;
+                else r.u16[dst_idx] = (uint16_t)packed;
+            }
+        }
+        break;
+    }
     SIMD(PUNPCKLBW): lane = 1; goto unpack;
     SIMD(PUNPCKHBW): lane = 1; high = 1; goto unpack;
     SIMD(PUNPCKLWD): lane = 2; goto unpack;

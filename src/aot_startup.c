@@ -2,6 +2,7 @@
 #include "aot_startup.h"
 #include "aot_entries.h"
 #include "aot_memory.h"
+#include "pad_abi.h"
 #include "gpu/platform/gnm/guest_abi.h"
 #include "gpu/platform/videoout/guest_abi.h"
 #include "runtime.h"
@@ -13,6 +14,9 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include "aot_cpu.h"
+#ifdef BB_AOT_GPU
+#include "aot_gpu_fault.h"
+#endif
 
 enum { STACK_SIZE = 8 * 1024 * 1024, MAX_HANDLES = 65536, MAX_FINALIZERS = 1024, MAX_ONCE_DEPTH = 32 };
 #define GUEST_FINALIZER (BB_AOT_SCRATCH_BASE + 0x1000)
@@ -109,6 +113,8 @@ struct Startup {
 #ifdef BB_AOT_GPU
     int gpu_active;
     int announced_compute_submit;
+    int32_t video_handle;
+    uint64_t gfx_submissions, submitted_frames, requested_flips;
     struct {
         uint64_t ring, read_ptr;
         uint32_t dwords, signalled;
@@ -124,17 +130,24 @@ typedef enum {
     SELF, ATTR_INIT, ATTR_GET, ATTR_AFFINITY, ATTR_DESTROY, ATTR_SET_WORD, ATTR_SET_INT, ATTR_SET_PARAM,
     RW_INIT, RW_DESTROY, RW_READ, RW_WRITE, RW_TRY_READ, RW_TRY_WRITE, RW_UNLOCK, RW_TIMED_READ, RW_TIMED_WRITE,
     SEMA_CREATE, SEMA_WAIT, SEMA_SIGNAL, SEMA_POLL, SEMA_CANCEL, SEMA_DELETE,
-    GETTIMEOFDAY, SYSMODULE, CONTENT_INIT, CONTENT_PARAM, USER_INIT, COMMON_DIALOG_INIT,
+    GETTIMEOFDAY, SYSMODULE, CONTENT_INIT, CONTENT_PARAM, USER_INIT, USER_INITIAL, USER_LIST,
+    USER_NAME, USER_EVENT, USER_TERMINATE, SYSTEM_STATUS, SYSTEM_EVENT, HIDE_SPLASH, COMMON_DIALOG_INIT,
+    PLAYGO_INIT, PLAYGO_OPEN, PLAYGO_CHUNK_IDS, PLAYGO_LOCUS, PLAYGO_SPEED,
     SYSTEM_PARAM, NP_RESTRICTION, NET_INIT, NET_POOL_CREATE, SSL_INIT, HTTP_INIT, HTTP_TEMPLATE, HTTP_NONBLOCK,
     HTTP_EPOLL_CREATE, HTTP_ADD_HEADER, HTTP_WAIT, SIGPROCMASK, CLOCK_GETTIME, KERNEL_CLOCK_GETTIME,
-    ERRNO_LOCATION, PROCESS_TIME, KERNEL_USLEEP,
+    ERRNO_LOCATION, PROCESS_TIME, READ_TSC, TSC_FREQUENCY, KERNEL_USLEEP,
     AJM_INIT, AJM_REGISTER, AUDIO_INIT, AUDIO_OPEN, AUDIO_VOLUME, AUDIO_OUTPUT, AUDIO_STATE,
-    FILE_OPEN, FILE_CLOSE, FILE_STAT, FILE_FSTAT, FILE_READ, FILE_PREAD, FILE_LSEEK, PTHREAD_ONCE,
+    FILE_OPEN, FILE_CLOSE, FILE_STAT, FILE_FSTAT, FILE_READ, FILE_PREAD, FILE_LSEEK,
+    FILE_MKDIR, FILE_GETDENTS, PTHREAD_ONCE,
     THREAD_CREATE, THREAD_JOIN, THREAD_DETACH, THREAD_YIELD, THREAD_EXIT,
     THREAD_AFFINITY_SET, THREAD_AFFINITY_GET, THREAD_PRIO_SET, THREAD_PRIO_GET,
     COND_WAIT, COND_TIMED_WAIT,
     GNM_TESS_FACTOR_RING_BASE, GNM_VALIDATE_BUFFERS, GNM_MAP_COMPUTE, GNM_INIT_COMMANDS,
-    GNM_SET_CS_SHADER, GNM_DING_DONG, GNM_UNMAP_COMPUTE, GNM_USER_PA_ENABLED,
+    GNM_CS_SHADER, GNM_PS_SHADER, GNM_VS_SHADER, GNM_ES_SHADER, GNM_GS_SHADER, GNM_HS_SHADER, GNM_LS_SHADER,
+    GNM_DING_DONG, GNM_UNMAP_COMPUTE, GNM_USER_PA_ENABLED,
+    GNM_MARKER, GNM_COLOR_MARKER, GNM_POP_MARKER,
+    GNM_SUBMIT, GNM_SUBMIT_FLIP, GNM_SUBMIT_DONE, GNM_SUBMITS_ALLOWED, GNM_WAIT_FLIP,
+    PAD_INIT, PAD_OPEN, PAD_CLOSE, PAD_RESET, PAD_FLAG, PAD_VIBRATION, PAD_INFO, PAD_STATE,
     GPU_EQ_CREATE, GPU_EQ_DELETE, GPU_VIDEO_OPEN, GPU_VIDEO_RATE, GPU_VIDEO_ADD_FLIP,
     GPU_VIDEO_ATTR, GPU_VIDEO_REGISTER, GPU_VIDEO_FLIP_STATUS, GPU_VIDEO_SUBMIT_FLIP,
     STACK_CANARY, NEED_LIBC,
@@ -170,6 +183,9 @@ static Import import_kind(const char *name) {
         {"El+cQ20DynU#p#J", ATTR_SET_WORD}, {"-Wreprtu0Qs#p#J", ATTR_SET_INT},
         {"4+h9EzwKF4I#p#J", ATTR_SET_INT}, {"eXbUSpEaTsA#p#J", ATTR_SET_INT},
         {"DzES9hQF4f4#p#J", ATTR_SET_PARAM},
+        {"EotR8a3ASf4#I#J", SELF}, {"wtkt-teR1so#I#J", ATTR_INIT},
+        {"zHchY8ft5pk#I#J", ATTR_DESTROY}, {"2Q0z6rnBrTE#I#J", ATTR_SET_WORD},
+        {"E+tyo3lp5Lw#I#J", ATTR_SET_INT}, {"euKRgm0Vn2M#I#J", ATTR_SET_PARAM},
         {"6ULAa0fq4jA#p#J", RW_INIT}, {"BB+kb08Tl9A#p#J", RW_DESTROY},
         {"Ox9i0c7L5w0#p#J", RW_READ}, {"mqdNorrB+gI#p#J", RW_WRITE},
         {"XD3mDeybCnk#p#J", RW_TRY_READ}, {"bIHoZCTomsI#p#J", RW_TRY_WRITE},
@@ -183,6 +199,13 @@ static Import import_kind(const char *name) {
         {"eR2bZFAAU0Q#M#N", SYSMODULE},
         {"R9lA82OraNs#c#d", CONTENT_INIT}, {"99b82IKXpH4#c#d", CONTENT_PARAM},
         {"j3YMu1MVNNo#D#E", USER_INIT},
+        {"CdWp0oHWGr0#D#E", USER_INITIAL}, {"fPhymKNvK-A#D#E", USER_LIST},
+        {"1xxcMiGu2fo#D#E", USER_NAME}, {"yH17Q6NWtVg#D#E", USER_EVENT},
+        {"bwFjS+bX9mA#D#E", USER_TERMINATE}, {"rPo6tV8D9bM#V#W", SYSTEM_STATUS},
+        {"656LMQSrg6U#V#W", SYSTEM_EVENT}, {"Vo5V8KAwCmk#V#W", HIDE_SPLASH},
+        {"ts6GlZOKRrE#n#o", PLAYGO_INIT}, {"M1Gma1ocrGE#n#o", PLAYGO_OPEN},
+        {"73fF1MFU8hA#n#o", PLAYGO_CHUNK_IDS}, {"uWIYLFkkwqk#n#o", PLAYGO_LOCUS},
+        {"4AAcTU9R3XM#n#o", PLAYGO_SPEED},
         {"uoUpLGNkygk#Z#a", COMMON_DIALOG_INIT}, {"fZo48un7LK4#V#W", SYSTEM_PARAM},
         {"A2CQ3kgSopQ#R#S", NP_RESTRICTION},
         {"Nlev7Lg8k3A#E#F", NET_INIT}, {"dgJBaeJnGpo#E#F", NET_POOL_CREATE},
@@ -192,8 +215,9 @@ static Import import_kind(const char *name) {
         {"qISjDHrxONc#K#L", HTTP_WAIT},
         {"6xVpy0Fdq+I#p#J", SIGPROCMASK}, {"aPcyptbOiZs#p#J", SIGPROCMASK},
         {"lLMT9vJAck0#p#J", CLOCK_GETTIME}, {"4J2sUJmuHZQ#p#J", PROCESS_TIME},
+        {"-2IRUCO--PM#p#J", READ_TSC}, {"1j3S3n-tTW4#p#J", TSC_FREQUENCY},
         {"QBi7HCK03hw#p#J", KERNEL_CLOCK_GETTIME}, {"9BcDykPmo1I#p#J", ERRNO_LOCATION},
-        {"1jfXLRVzisc#p#J", KERNEL_USLEEP},
+        {"1jfXLRVzisc#p#J", KERNEL_USLEEP}, {"QcteRwbsnV0#I#J", KERNEL_USLEEP},
         {"dl+4eHSzUu4#N#O", AJM_INIT}, {"Q3dyFuwGn64#N#O", AJM_REGISTER},
         {"JfEPXVxhFqA#G#H", AUDIO_INIT}, {"ekNvsT22rsY#G#H", AUDIO_OPEN}, {"b+uAV89IlxE#G#H", AUDIO_VOLUME},
         {"QOQtbeDqsT4#G#H", AUDIO_OUTPUT},
@@ -205,9 +229,24 @@ static Import import_kind(const char *name) {
         {"A+uGq+3KFtQ#B#C", GNM_MAP_COMPUTE},
         {"nF6bFRUBRAU#B#C", GNM_INIT_COMMANDS},
         {"0H2vBYbTLHI#B#C", GNM_INIT_COMMANDS},
-        {"KXltnCwEJHQ#B#C", GNM_SET_CS_SHADER},
+        {"KXltnCwEJHQ#B#C", GNM_CS_SHADER},
+        {"bQVd5YzCal0#B#C", GNM_PS_SHADER}, {"4MgRw-bVNQU#B#C", GNM_PS_SHADER},
+        {"gAhCn6UiU4Y#B#C", GNM_VS_SHADER}, {"V31V01UiScY#B#C", GNM_VS_SHADER},
+        {"FUHG8sQ3R58#B#C", GNM_ES_SHADER}, {"vckdzbQ46SI#B#C", GNM_LS_SHADER},
+        {"UJwNuMBcUAk#B#C", GNM_GS_SHADER}, {"nLM2i2+65hA#B#C", GNM_GS_SHADER},
+        {"VJNjFtqiF5w#B#C", GNM_HS_SHADER}, {"GNlx+y7xPdE#B#C", GNM_HS_SHADER},
         {"bX5IbRvECXk#B#C", GNM_DING_DONG}, {"ArSg-TGinhk#B#C", GNM_UNMAP_COMPUTE},
         {"jg33rEKLfVs#B#C", GNM_USER_PA_ENABLED},
+        {"W1Etj-jlW7Y#B#C", GNM_MARKER}, {"jiItzS6+22g#B#C", GNM_MARKER},
+        {"aPIZJTXC+cU#B#C", GNM_COLOR_MARKER}, {"7qZVNgEu+SY#B#C", GNM_POP_MARKER},
+        {"zwY0YV91TTI#B#C", GNM_SUBMIT}, {"yvZ73uQUqrk#B#C", GNM_SUBMIT_DONE},
+        {"xbxNatawohc#B#C", GNM_SUBMIT_FLIP},
+        {"b08AgtPlHPg#B#C", GNM_SUBMITS_ALLOWED}, {"1qXLHIpROPE#B#C", GNM_WAIT_FLIP},
+        {"hv1luiJrqQM#A#B", PAD_INIT}, {"xk0AcarP3V4#A#B", PAD_OPEN},
+        {"6ncge5+l5Qs#A#B", PAD_CLOSE}, {"rIZnR6eSpvk#A#B", PAD_RESET},
+        {"r44mAxdSG+U#A#B", PAD_FLAG}, {"vDLMoJLde8I#A#B", PAD_FLAG},
+        {"yFVnOdGxvZY#A#B", PAD_VIBRATION}, {"gjP9-KQzoUk#A#B", PAD_INFO},
+        {"YndgXqQVV7c#A#B", PAD_STATE},
         {"Up36PTk687E#C#D", GPU_VIDEO_OPEN},
         {"D0OdFMjp46I#p#J", GPU_EQ_CREATE}, {"jpFjmgAC5AE#p#J", GPU_EQ_DELETE},
         {"HXzjK9yI30k#C#D", GPU_VIDEO_ADD_FLIP},
@@ -218,6 +257,9 @@ static Import import_kind(const char *name) {
         {"U46NwOiJpys#C#D", GPU_VIDEO_SUBMIT_FLIP},
 #endif
         {"eV9wAD2riIA#p#J", FILE_STAT},
+        {"E6ao34wPw+U#I#J", FILE_STAT}, {"mqQMh1zPPT8#p#J", FILE_FSTAT},
+        {"DRuBt2pvICk#p#J", FILE_READ}, {"taRWhTJFTgE#p#J", FILE_GETDENTS},
+        {"JGMio+21L4c#I#J", FILE_MKDIR}, {"1-LFLmRFxxM#p#J", FILE_MKDIR},
         {"1G3lF1Gg1k8#p#J", FILE_OPEN}, {"UK2Tl2DWUns#p#J", FILE_CLOSE},
         {"kBwCPsYX-m4#p#J", FILE_FSTAT}, {"Cg4srZ6TKbU#p#J", FILE_READ},
         {"+r3rMFwItV4#p#J", FILE_PREAD}, {"oib76F-12fk#p#J", FILE_LSEEK},
@@ -261,20 +303,20 @@ static unsigned char *span(const Startup *s, uint64_t address, uint64_t size, ui
         return s->stack + (address - BB_AOT_STACK_BASE);
     if (inside(BB_AOT_SCRATCH_BASE, sizeof s->scratch, address, size))
         return (unsigned char *)s->scratch + (address - BB_AOT_SCRATCH_BASE);
+    if (address - THREAD_BASE < MAX_WORKERS * THREAD_STRIDE) {
+        /* init_worker assigns each stack and its TLS a distinct 32 MiB slot. */
+        const Worker *worker = s->workers[(address - THREAD_BASE) / THREAD_STRIDE];
+        if (!worker || (permission & 4)) return NULL;
+        for (size_t j = 0; j < worker->mapping_count; ++j) {
+            const ThreadMapping *m = &worker->mappings[j];
+            if (inside(m->base, m->size, address, size)) return m->bytes + (address - m->base);
+        }
+        return NULL;
+    }
     for (uint64_t i = 0; i < s->regions->count; ++i) {
         const BbGuestMemory *r = &s->regions->regions[i];
         if ((r->permissions & permission) == permission && inside(r->guest_base, r->byte_size, address, size))
             return r->bytes + (address - r->guest_base);
-    }
-    if (address >= THREAD_BASE && address < THREAD_BASE + MAX_WORKERS * THREAD_STRIDE && !(permission & 4)) {
-        for (size_t i = 0; i < MAX_WORKERS; ++i) {
-            const Worker *worker = s->workers[i];
-            if (!worker) continue;
-            for (size_t j = 0; j < worker->mapping_count; ++j) {
-                const ThreadMapping *m = &worker->mappings[j];
-                if (inside(m->base, m->size, address, size)) return m->bytes + (address - m->base);
-            }
-        }
     }
     return bb_aot_memory_span(address, size, permission);
 }
@@ -325,16 +367,33 @@ static uint32_t init_gpu_commands(Startup *s, const char *name, uint64_t address
     return init(commands, BB_GPU_GNM_HW_INIT_WORDS);
 }
 
-static uint32_t set_cs_shader(Startup *s, const char *name, const uint64_t a[6]) {
+static uint32_t emit_shader(Startup *s, Import op, const char *name, const uint64_t a[6]) {
+    /* Register counts and packet reservations in gnm_commands.cpp, in dwords.
+     * Snapshot the input first in case it aliases the output. Only PS allows
+     * null registers (disable the pixel shader). */
+    static const struct { uint8_t regs, words, modifier; } stages[] = {
+        [GNM_CS_SHADER] = {BB_GPU_GNM_CS_REG_WORDS, 25, 0},
+        [GNM_PS_SHADER] = {12, 40, 0}, [GNM_VS_SHADER] = {7, 29, 1},
+        [GNM_ES_SHADER] = {4, 20, 1}, [GNM_GS_SHADER] = {7, 29, 0},
+        [GNM_HS_SHADER] = {7, 30, 1}, [GNM_LS_SHADER] = {4, 23, 1},
+    };
     const uint32_t dwords = (uint32_t)a[1];
-    uint32_t registers[BB_GPU_GNM_CS_REG_WORDS];
-    const unsigned char *source = span(s, a[2], sizeof registers, 1);
+    if (dwords < stages[op].words || a[0] % sizeof(uint32_t)) return UINT32_MAX;
+    uint32_t registers[12];
+    if (a[2]) {
+        const size_t size = stages[op].regs * sizeof(uint32_t);
+        const unsigned char *source = span(s, a[2], size, 1);
+        if (!source) return UINT32_MAX;
+        memcpy(registers, source, size);
+    } else if (op != GNM_PS_SHADER) return UINT32_MAX;
     uint32_t *commands = (uint32_t *)span(s, a[0], (uint64_t)dwords * 4, 2);
-    if (!source || !commands || a[0] % sizeof(uint32_t)) return UINT32_MAX;
-    int32_t (ABI *emit)(uint32_t *, uint32_t, const uint32_t *) = (void *)bbgpu_resolve(name);
-    if (!emit) return UINT32_MAX;
-    memcpy(registers, source, sizeof registers);
-    return (uint32_t)emit(commands, dwords, registers);
+    const uintptr_t entry = bbgpu_resolve(name);
+    if (!commands || !entry) return UINT32_MAX;
+    if (stages[op].modifier)
+        return (uint32_t)((int32_t (ABI *)(uint32_t *, uint32_t, const uint32_t *, uint32_t))entry)
+            (commands, dwords, registers, (uint32_t)a[3]);
+    return (uint32_t)((int32_t (ABI *)(uint32_t *, uint32_t, const uint32_t *))entry)
+        (commands, dwords, a[2] ? registers : NULL);
 }
 
 static uint32_t compute_queue_call(Startup *s, Import op, const char *name, const uint64_t a[6]) {
@@ -444,6 +503,153 @@ static int copy_guest_string(const Startup *s, uint64_t address, char *out, size
 }
 
 #ifdef BB_AOT_GPU
+/* Only the arrays describing the submission are temporary. The GPU process
+ * reads commands asynchronously at their original shared guest addresses. */
+enum { MAX_GFX_BUFFERS = 256 };
+typedef struct {
+    uint32_t *data[MAX_GFX_BUFFERS];
+    uint32_t bytes[MAX_GFX_BUFFERS];
+} CommandBuffers;
+
+static int read_command_buffers(Startup *s, CommandBuffers *out, uint32_t count,
+                                uint64_t pointers, uint64_t sizes, int allow_empty) {
+    if (!count || count > MAX_GFX_BUFFERS) return 0;
+    const unsigned char *addresses = span(s, pointers, count * sizeof(uint64_t), 1);
+    const unsigned char *lengths = span(s, sizes, count * sizeof(uint32_t), 1);
+    if (!addresses || !lengths) return 0;
+    memcpy(out->bytes, lengths, count * sizeof(uint32_t));
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t address = load64(addresses + i * sizeof(uint64_t));
+        const uint32_t bytes = out->bytes[i];
+        if (allow_empty && !bytes) {
+            out->data[i] = NULL;
+            continue;
+        }
+        if (!bytes || bytes > 0x3ffffc || ((address | bytes) & 3)) return 0;
+        out->data[i] = (uint32_t *)bb_aot_memory_span(address, bytes, BB_AOT_MEM_READ);
+        if (!out->data[i]) return 0;
+    }
+    return 1;
+}
+
+static uint32_t submit_graphics(Startup *s, Import op, const char *name, const uint64_t a[6]) {
+    const uintptr_t entry = bbgpu_resolve(name);
+    if (!entry) return BB_GPU_GNM_INVALID;
+    if (op == GNM_SUBMIT_DONE || op == GNM_SUBMITS_ALLOWED) {
+        const uint32_t result = (uint32_t)((int32_t (ABI *)(void))entry)();
+        if (op == GNM_SUBMIT_DONE && !result && ++s->submitted_frames == 1)
+            puts("ARM64 GPU: first sceGnmSubmitDone accepted");
+        return result;
+    }
+    if (op == GNM_WAIT_FLIP) {
+        if ((uint32_t)a[1] != 7 || (a[0] & 3) || s->video_handle <= 0 ||
+            (int32_t)a[2] != s->video_handle || (uint32_t)a[3] >= BB_VIDEOOUT_MAX_BUFFERS) return UINT32_MAX;
+        uint32_t *cmd = (uint32_t *)span(s, a[0], 7 * sizeof(uint32_t), 2);
+        if (!cmd) return UINT32_MAX;
+        return (uint32_t)((int32_t (ABI *)(uint32_t *, uint32_t, int32_t, uint32_t))entry)
+            (cmd, 7, s->video_handle, (uint32_t)a[3]);
+    }
+    CommandBuffers draw, constant;
+    const uint32_t count = (uint32_t)a[0];
+    if (!read_command_buffers(s, &draw, count, a[1], a[2], 0) ||
+        (a[4] && !read_command_buffers(s, &constant, count, a[3], a[4], 1))) return BB_GPU_GNM_INVALID;
+    uint32_t result;
+    if (op == GNM_SUBMIT_FLIP) {
+        /* The guest passes arguments 7..9 above its return address. The
+         * driver replaces a reserved 64-dword NOP in the final draw buffer. */
+        const uint64_t sp = s->active->cpu.state.gpr[4];
+        const unsigned char *stack = span(s, sp, 32, 1);
+        const uint32_t size = draw.bytes[count - 1];
+        if (!stack || size < 256 || s->video_handle <= 0 || (int32_t)a[5] != s->video_handle)
+            return BB_GPU_GNM_INVALID;
+        const uint32_t index = (uint32_t)load64(stack + 8);
+        const uint32_t mode = (uint32_t)load64(stack + 16);
+        const int64_t arg = (int64_t)load64(stack + 24);
+        const uintptr_t tail = (uintptr_t)draw.data[count - 1] + size - 256;
+        const uint32_t *packet = (const uint32_t *)bb_aot_memory_span(tail, 256, BB_AOT_MEM_READ | BB_AOT_MEM_WRITE);
+        if (index >= BB_VIDEOOUT_MAX_BUFFERS || !packet || packet[0] != 0xc03e1000 ||
+            (packet[1] == 0x68750778 && (packet[2] & 3))) return BB_GPU_GNM_INVALID;
+        result = (uint32_t)((int32_t (ABI *)(uint32_t, uint32_t **, uint32_t *, uint32_t **, uint32_t *,
+                                             uint32_t, uint32_t, uint32_t, int64_t))entry)
+            (count, draw.data, draw.bytes, a[4] ? constant.data : NULL, a[4] ? constant.bytes : NULL,
+             (uint32_t)a[5], index, mode, arg);
+        if (!result && ++s->requested_flips == 1)
+            printf("ARM64 GPU: first graphics flip requested for buffer %u\n", index);
+    } else {
+        const uint32_t *dcbs[MAX_GFX_BUFFERS], *ccbs[MAX_GFX_BUFFERS];
+        for (uint32_t i = 0; i < count; ++i) {
+            dcbs[i] = draw.data[i];
+            if (a[4]) ccbs[i] = constant.data[i];
+        }
+        result = (uint32_t)((int32_t (ABI *)(uint32_t, const uint32_t **, uint32_t *,
+                                             const uint32_t **, uint32_t *))entry)
+            (count, dcbs, draw.bytes, a[4] ? ccbs : NULL, a[4] ? constant.bytes : NULL);
+    }
+    if (!result && ++s->gfx_submissions == 1)
+        printf("ARM64 GPU: submitted first graphics commands (%u buffers)\n", count);
+    return result;
+}
+
+static uint32_t insert_marker(Startup *s, Import op, const char *name, const uint64_t a[6]) {
+    /* A type-3 PM4 packet encodes its size minus two in 14 bits. */
+    const uint32_t words = (uint32_t)a[1];
+    if (words <= 2 || words > 0x4001 || a[0] % sizeof(uint32_t)) return UINT32_MAX;
+    uint32_t *commands = (uint32_t *)span(s, a[0], words * sizeof(uint32_t), 2);
+    const uintptr_t entry = bbgpu_resolve(name);
+    if (!commands || !entry) return UINT32_MAX;
+    if (op == GNM_POP_MARKER)
+        return (uint32_t)((int32_t (ABI *)(uint32_t *, uint32_t))entry)(commands, words);
+
+    /* The driver uses strlen. Snapshot a terminated label before it writes
+     * the command buffer, including when the guest aliases the two. */
+    const size_t capacity = (words - 2) * sizeof(uint32_t);
+    char local[256];
+    char *label = capacity <= sizeof local ? local : malloc(capacity);
+    uint32_t result = UINT32_MAX;
+    if (label && copy_guest_string(s, a[2], label, capacity)) {
+        if (op == GNM_COLOR_MARKER)
+            result = (uint32_t)((int32_t (ABI *)(uint32_t *, uint32_t, const char *, uint32_t))entry)
+                (commands, words, label, (uint32_t)a[3]);
+        else
+            result = (uint32_t)((int32_t (ABI *)(uint32_t *, uint32_t, const char *))entry)
+                (commands, words, label);
+    }
+    if (label != local) free(label);
+    return result;
+}
+
+static uint32_t dispatch_pad(Startup *s, Import op, const char *name, const uint64_t a[6]) {
+    const uintptr_t entry = runtime_pad_resolve(name);
+    if (!entry) return BB_PAD_INVALID_ARGUMENT;
+    const int32_t handle = (int32_t)a[0];
+    if (op == PAD_INIT) return (uint32_t)((int32_t (ABI *)(void))entry)();
+    if (op == PAD_OPEN) {
+        /* The SDL provider ignores the optional device-specific parameter. */
+        return (uint32_t)((int32_t (ABI *)(int32_t, int32_t, int32_t, const void *))entry)
+            (handle, (int32_t)a[1], (int32_t)a[2], NULL);
+    }
+    if (op == PAD_CLOSE || op == PAD_RESET)
+        return (uint32_t)((int32_t (ABI *)(int32_t))entry)(handle);
+    if (op == PAD_FLAG)
+        return (uint32_t)((int32_t (ABI *)(int32_t, uint8_t))entry)(handle, (uint8_t)a[1]);
+    if (op == PAD_VIBRATION) {
+        const uint8_t *motors = span(s, a[1], 2, 1);
+        if (!motors) return BB_PAD_INVALID_ARGUMENT;
+        return (uint32_t)((int32_t (ABI *)(int32_t, const uint8_t *))entry)(handle, motors);
+    }
+    /* A guest buffer can be unaligned. Sample into native typed storage and
+     * copy exactly one record after a successful read. */
+    union { PadData data; ControllerInfo info; } sample;
+    const size_t size = op == PAD_STATE ? sizeof sample.data : sizeof sample.info;
+    unsigned char *out = span(s, a[1], size, 2);
+    if (!out) return BB_PAD_INVALID_ARGUMENT;
+    const int32_t status = op == PAD_STATE
+        ? ((int32_t (ABI *)(int32_t, PadData *))entry)(handle, &sample.data)
+        : ((int32_t (ABI *)(int32_t, ControllerInfo *))entry)(handle, &sample.info);
+    if (!status) memcpy(out, &sample, size);
+    return (uint32_t)status;
+}
+
 static uint32_t dispatch_video_startup(Startup *s, Import op, const char *name, const uint64_t a[6]) {
     const uintptr_t entry = bbgpu_resolve(name);
     if (!entry) return ORBIS_EINVAL;
@@ -451,7 +657,10 @@ static uint32_t dispatch_video_startup(Startup *s, Import op, const char *name, 
         if ((uint32_t)a[1] != 0 || a[3]) return BB_VIDEOOUT_INVALID_VALUE;
         const int32_t result = ((int32_t (ABI *)(int32_t, int32_t, int32_t, const void *))entry)
             ((int32_t)a[0], (int32_t)a[1], (int32_t)a[2], NULL);
-        if (result > 0) printf("ARM64 GPU: opened VideoOut port %d\n", result);
+        if (result > 0) {
+            s->video_handle = result;
+            printf("ARM64 GPU: opened VideoOut port %d\n", result);
+        }
         return (uint32_t)result;
     }
     if (op == GPU_EQ_CREATE) {
@@ -662,10 +871,29 @@ static uint64_t dispatch(Startup *s, Import op, const char *name, uint64_t a, ui
     if (op == USER_INIT) {
         int32_t priority;
         const unsigned char *params = a ? span(s, a, sizeof priority, 1) : NULL;
-        if (a && !params) return UINT32_C(0x80960005);
+        if (a && !params) return (uint32_t)BB_USER_INVALID_ARGUMENT;
         if (params) memcpy(&priority, params, sizeof priority);
         return (uint32_t)runtime_user_initialize(params ? &priority : NULL);
     }
+    if (op == USER_INITIAL || op == USER_LIST || op == USER_EVENT) {
+        int32_t values[4];
+        const size_t size = op == USER_INITIAL ? 4 : op == USER_EVENT ? 8 : 16;
+        /* Validate before consuming the single pending login event. */
+        unsigned char *slot = span(s, a, size, 2);
+        if (!slot) return (uint32_t)BB_USER_INVALID_ARGUMENT;
+        const int32_t result = op == USER_INITIAL ? runtime_user_initial(values)
+            : op == USER_EVENT ? runtime_user_event(values) : runtime_user_list(values);
+        if (!result) memcpy(slot, values, size);
+        return (uint32_t)result;
+    }
+    if (op == USER_NAME) {
+        char *name_buffer = (char *)span(s, b, c ? c : 1, 2);
+        return (uint32_t)runtime_user_name((int32_t)a, name_buffer, c);
+    }
+    if (op == USER_TERMINATE) return (uint32_t)runtime_user_terminate();
+    if (op == SYSTEM_STATUS) return (uint32_t)runtime_system_status(span(s, a, 12, 2));
+    if (op == SYSTEM_EVENT) return (uint32_t)runtime_system_event(NULL);
+    if (op == HIDE_SPLASH) return (uint32_t)runtime_hide_splash();
     if (op == COMMON_DIALOG_INIT) {
         const uint32_t status = (uint32_t)runtime_common_dialog_initialize();
         if (!status) puts("ARM64 startup: sceCommonDialogInitialize returned 0");
@@ -755,6 +983,8 @@ static uint64_t dispatch(Startup *s, Import op, const char *name, uint64_t a, ui
     }
 #endif
     if (op == PROCESS_TIME) return runtime_process_time_us();
+    if (op == READ_TSC) return bb_aot_read_tsc();
+    if (op == TSC_FREQUENCY) return bb_aot_tsc_frequency();
     if (op == AJM_INIT) {
         unsigned char *slot = span(s, b, sizeof(uint32_t), 2);
         uint32_t id;
@@ -1038,6 +1268,51 @@ static uint32_t try_guest_mutex(Startup *s, uint64_t address) {
     return result;
 }
 
+static uint32_t dispatch_playgo(Startup *s, Import op, const uint64_t a[6]) {
+    /* Offline installation needs no persistent guest pointers. Validate the
+     * work buffer described by the x86-64 init record before reading app0. */
+    if (op == PLAYGO_INIT) {
+        const unsigned char *params = span(s, a[0], 16, 1);
+        if (!params) return BB_PLAYGO_BAD_POINTER;
+        const uint32_t size = (uint32_t)load64(params + 8);
+        if (!size) return BB_PLAYGO_BAD_SIZE;
+        if (!span(s, load64(params), size, 3)) return BB_PLAYGO_BAD_POINTER;
+        return (uint32_t)runtime_playgo_init(NULL);
+    }
+    if (op == PLAYGO_OPEN) {
+        unsigned char *out = span(s, a[0], sizeof(int32_t), 2);
+        if (!out) return BB_PLAYGO_BAD_POINTER;
+        int32_t handle;
+        const int32_t result = runtime_playgo_open(&handle, NULL);
+        if (!result) memcpy(out, &handle, sizeof handle);
+        return (uint32_t)result;
+    }
+    const int32_t handle = (int32_t)a[0];
+    if (op == PLAYGO_SPEED) return (uint32_t)runtime_playgo_speed(handle, (int32_t)a[1]);
+    const uint32_t count = (uint32_t)a[2];
+    if (op == PLAYGO_CHUNK_IDS) {
+        uint32_t n;
+        int32_t result = runtime_playgo_chunk_ids(handle, NULL, 0, &n);
+        if (result) return (uint32_t)result;
+        unsigned char *out = span(s, a[3], sizeof n, 2);
+        if (!out) return BB_PLAYGO_BAD_POINTER;
+        if (a[1]) {
+            if (!count) return BB_PLAYGO_BAD_SIZE;
+            const uint32_t capacity = count < n ? count : n;
+            unsigned char *ids = span(s, a[1], (uint64_t)capacity * sizeof(uint16_t), 2);
+            if (!ids || ((uintptr_t)ids & 1)) return BB_PLAYGO_BAD_POINTER;
+            result = runtime_playgo_chunk_ids(handle, (uint16_t *)ids, count, &n);
+        }
+        if (!result) memcpy(out, &n, sizeof n);
+        return (uint32_t)result;
+    }
+    if (!count) return BB_PLAYGO_BAD_SIZE;
+    const unsigned char *ids = span(s, a[1], (uint64_t)count * sizeof(uint16_t), 1);
+    unsigned char *loci = span(s, a[3], count, 2);
+    if (!ids || ((uintptr_t)ids & 1) || !loci) return BB_PLAYGO_BAD_POINTER;
+    return (uint32_t)runtime_playgo_locus(handle, (const uint16_t *)ids, count, (int8_t *)loci);
+}
+
 static uint32_t dispatch_http_header(Startup *s, const uint64_t args[6]) {
     char name[256], value[1024];
     if ((args[1] && !copy_guest_string(s, args[1], name, sizeof name)) ||
@@ -1054,26 +1329,48 @@ static uint32_t dispatch_audio_open(const char *name, const uint64_t args[6]) {
                           (uint32_t)args[4], (uint32_t)args[5]);
 }
 
+static uint64_t file_fault(const char *name) {
+    /* Some POSIX symbols, including fstat and _read, also use #p#J. */
+    const char *symbol = runtime_symbol(name);
+    if (symbol && strncmp(symbol, "sceKernel", 9)) {
+        *runtime_errno() = 14; /* PS4 EFAULT */
+        return UINT64_MAX;
+    }
+    return (uint64_t)(int64_t)(int32_t)ORBIS_EFAULT;
+}
+
 static uint64_t dispatch_file(Startup *s, Import op, const char *name, const uint64_t a[6]) {
     uintptr_t fn = runtime_file_resolve(name);
+    if (!fn) { s->active->invalid_import = 1; return 0; }
     if (op == FILE_CLOSE) return ((int64_t (ABI *)(int))fn)((int)a[0]);
     if (op == FILE_LSEEK)
         return ((int64_t (ABI *)(int, int64_t, int))fn)((int)a[0], (int64_t)a[1], (int)a[2]);
-    if (op == FILE_READ || op == FILE_PREAD) {
+    if (op == FILE_READ || op == FILE_PREAD || op == FILE_GETDENTS) {
         unsigned char empty;
         unsigned char *out = a[2] ? span(s, a[1], a[2], 2) : &empty;
-        if (!out) return ORBIS_EFAULT;
+        if (!out) return file_fault(name);
+        if (op == FILE_GETDENTS) {
+            int64_t base;
+            unsigned char *offset = a[3] ? span(s, a[3], sizeof base, 2) : NULL;
+            if (a[3] && !offset) return file_fault(name);
+            const int64_t result = ((int64_t (ABI *)(int, char *, uint64_t, int64_t *))fn)
+                ((int)a[0], (char *)out, a[2], offset ? &base : NULL);
+            if (result >= 0 && offset) memcpy(offset, &base, sizeof base);
+            return (uint64_t)result;
+        }
         if (op == FILE_READ) return ((int64_t (ABI *)(int, void *, uint64_t))fn)((int)a[0], out, a[2]);
         return ((int64_t (ABI *)(int, void *, uint64_t, int64_t))fn)((int)a[0], out, a[2], (int64_t)a[3]);
     }
 
     char path[1024];
-    if (op != FILE_FSTAT && !copy_guest_string(s, a[0], path, sizeof path)) return ORBIS_EFAULT;
+    if (op != FILE_FSTAT && !copy_guest_string(s, a[0], path, sizeof path)) return file_fault(name);
+    if (op == FILE_MKDIR)
+        return ((int64_t (ABI *)(const char *, int))fn)(path, (int)a[1]);
     if (op == FILE_OPEN)
         return ((int64_t (ABI *)(const char *, int, int))fn)(path, (int)a[1], (int)a[2]);
     BbGuestStat status;
     unsigned char *out = span(s, a[1], sizeof status, 2);
-    if (!out) return ORBIS_EFAULT;
+    if (!out) return file_fault(name);
     const uint64_t result = op == FILE_STAT ? ((int64_t (ABI *)(const char *, BbGuestStat *))fn)(path, &status)
                                            : ((int64_t (ABI *)(int, BbGuestStat *))fn)((int)a[0], &status);
     if (!result) memcpy(out, &status, sizeof status);
@@ -1103,7 +1400,8 @@ static void on_import(Startup *s, uint64_t address) {
         s->active->cpu.state.gpr[8], s->active->cpu.state.gpr[9]};
     const BbMemoryImport mem = s->imports[idx].memory;
     const Import op = s->imports[idx].kind;
-    const int posix_sync = op >= MUTEX_INIT && op <= COND_BROADCAST && strstr(name, "#I#J");
+    const int posix_sync = ((op >= MUTEX_INIT && op <= COND_BROADCAST) ||
+                            (op >= ATTR_INIT && op <= ATTR_SET_PARAM)) && strstr(name, "#I#J");
     if (op == MUTEX_LOCK) {
         *runtime_errno() = load_guest_errno(s);
         const uint32_t result = try_guest_mutex(s, args[0]);
@@ -1134,14 +1432,18 @@ static void on_import(Startup *s, uint64_t address) {
 #ifdef BB_AOT_GPU
         : op == GNM_MAP_COMPUTE ? map_compute_queue(s, name, args)
         : op == GNM_INIT_COMMANDS ? init_gpu_commands(s, name, args[0], (uint32_t)args[1])
-        : op == GNM_SET_CS_SHADER ? set_cs_shader(s, name, args)
+        : op >= GNM_CS_SHADER && op <= GNM_LS_SHADER ? emit_shader(s, op, name, args)
         : op == GNM_DING_DONG || op == GNM_UNMAP_COMPUTE ? compute_queue_call(s, op, name, args)
+        : op >= GNM_MARKER && op <= GNM_POP_MARKER ? insert_marker(s, op, name, args)
+        : op >= GNM_SUBMIT && op <= GNM_WAIT_FLIP ? submit_graphics(s, op, name, args)
+        : op >= PAD_INIT && op <= PAD_STATE ? dispatch_pad(s, op, name, args)
         : op >= GPU_EQ_CREATE && op <= GPU_VIDEO_SUBMIT_FLIP ? dispatch_video_startup(s, op, name, args)
 #endif
         : op >= SEMA_CREATE && op <= SEMA_DELETE ? dispatch_sema(s, op, name, args)
+        : op >= PLAYGO_INIT && op <= PLAYGO_SPEED ? dispatch_playgo(s, op, args)
         : op == HTTP_ADD_HEADER ? dispatch_http_header(s, args)
         : op == AUDIO_OPEN ? dispatch_audio_open(name, args)
-        : op >= FILE_OPEN && op <= FILE_LSEEK ? dispatch_file(s, op, name, args)
+        : op >= FILE_OPEN && op <= FILE_GETDENTS ? dispatch_file(s, op, name, args)
         : dispatch(s, op, native_name, args[0], args[1], args[2]);
     store_guest_errno(s, *runtime_errno());
     if (posix_sync) value &= UINT16_MAX;
@@ -1773,6 +2075,22 @@ static BbStep execute_guest_bounded(Startup *s, uint64_t pc, uint64_t end, uint6
         size_t available;
         const unsigned char *code = guest_code(s, pc, &available);
         if (!code) return BB_STEP_FETCH;
+        if (*code == 0xf3 && (pc - AOT_BASE < s->boot->size ||
+                              (!s->booting_eboot && inside(GUEST_FINALIZER, sizeof s->fixtures, pc, 1)))) {
+            /* Keep REP accounting identical to single stepping. Never cross
+             * a clock check, worker scheduling point or instruction limit. */
+            const uint64_t before = exec->instructions - 1;
+            const uint64_t to_clock = 4096 - before % 4096;
+            const uint64_t to_yield = 100000 - before % 100000;
+            uint64_t limit = instruction_budget - before;
+            if (limit > to_clock) limit = to_clock;
+            if (limit > to_yield) limit = to_yield;
+            const uint64_t steps = bb_aot_batch_stos(cpu, code, available, memory_span, s, limit);
+            if (steps) {
+                exec->instructions += steps - 1;
+                continue;
+            }
+        }
         const size_t index = (*code == 0xc4 || *code == 0xc5) ? avx_index(pc) : SIZE_MAX;
         BbStep status = index != SIZE_MAX ? resume_avx(s, index, code, available)
             : bb_aot_step(s->decoder, cpu, code, available, memory_span, s);
@@ -1995,15 +2313,20 @@ static int verify_avx_handoff(Startup *s) {
     const uint32_t added[8] = {3, 7, 3, 7};
     const uint32_t fp_values[8] = {0x3f800000, 0x7fc00000, 0x80000000, 0x40000000};
     const uint32_t different[8] = {0, UINT32_MAX, 0, 0};
+    /* VCMPNLESS xmm6,xmm2,xmm6 compares 1 > -1, copies the other three
+     * lanes from xmm2 and clears the high half of the aliased destination. */
+    const uint32_t not_less_equal[8] = {UINT32_MAX, 0x7fc00000, 0x80000000, 0x40000000};
     memcpy(s->scratch + 272, comparison, sizeof comparison);
     if (write_ymm(s, 0, reduction_left) ||
         write_ymm(s, 1, reduction_right) ||
         write_ymm(s, 2, fp_values) ||
+        write_ymm(s, 6, mix_right) ||
         call_guest(s, AOT_BASE + AOT_AVX_PROBE + AOT_AVX_PROBE_REDUCTION, BB_AOT_SCRATCH_BASE + 272, 0) ||
         !reached_return(s) ||
         read_ymm(s, 3, result) || memcmp(result, compared, sizeof result) ||
         read_ymm(s, 1, result) || memcmp(result, moved, sizeof result) ||
         read_ymm(s, 4, result) || memcmp(result, different, sizeof result) ||
+        read_ymm(s, 6, result) || memcmp(result, not_less_equal, sizeof result) ||
         read_ymm(s, 0, result) || memcmp(result, added, sizeof result))
         return 0;
     const uint64_t zero[] = {0, 0, 0, 0};
@@ -2042,6 +2365,58 @@ static uint64_t find_import(const Startup *s, const char *name) {
     return 0;
 }
 
+#ifdef BB_AOT_GPU
+/* Exercise the guest import slots and the real driver without submitting
+ * packets. A bad span must fail before touching the destination. */
+static int verify_gpu_commands(Startup *s) {
+    const uint64_t marker = find_import(s, "W1Etj-jlW7Y#B#C");
+    const uint64_t ps = find_import(s, "bQVd5YzCal0#B#C");
+    const uint64_t addr = BB_AOT_SCRATCH_BASE + 512;
+    unsigned char *buffer = s->scratch + 512;
+    const uint64_t end = BB_AOT_SCRATCH_BASE + sizeof s->scratch;
+    memset(buffer, 0xa5, 168);
+    memcpy(buffer + 8, "GPU", 4);
+    if (!marker || !ps ||
+        call_guest_args(s, marker, (uint64_t[6]){addr, 6, addr + 8}) ||
+        !reached_return(s) || s->active->cpu.state.gpr[0] ||
+        load64(buffer) != UINT64_C(0x68750001c0041000) || memcmp(buffer + 8, "GPU", 4) ||
+        buffer[24] != 0xa5) return 0;
+    s->scratch[sizeof s->scratch - 1] = 'x';
+    const uint64_t bad[][4] = {
+        {marker, addr, 6, end - 1}, {marker, addr + 1, 6, addr + 8},
+        {ps, addr, 39, 0}, {ps, addr, 40, end - 44}, {ps, end - 4, 40, 0}
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {
+        if (call_guest_args(s, bad[i][0], (uint64_t[6]){bad[i][1], bad[i][2], bad[i][3]}) ||
+            !reached_return(s) || (uint32_t)s->active->cpu.state.gpr[0] != UINT32_MAX ||
+            load64(buffer) != UINT64_C(0x68750001c0041000)) return 0;
+    }
+    s->scratch[sizeof s->scratch - 1] = 0;
+    if (call_guest_args(s, ps, (uint64_t[6]){addr, 40, 0}) || !reached_return(s) ||
+        s->active->cpu.state.gpr[0] || load64(buffer + 8) || buffer[160] != 0xa5) return 0;
+    /* A guest-readable but private packet cannot be consumed asynchronously. */
+    const uint64_t submit = find_import(s, "zwY0YV91TTI#B#C");
+    store64(buffer, addr + 16);
+    store64(buffer + 8, 24);
+    if (!submit || call_guest_args(s, submit, (uint64_t[6]){1, addr, addr + 8}) ||
+        !reached_return(s) || s->active->cpu.state.gpr[0] != BB_GPU_GNM_INVALID ||
+        s->gfx_submissions) return 0;
+    /* Reject truncated pad records before SDL samples input or sends rumble. */
+    const uint64_t pad[][2] = {
+        {find_import(s, "YndgXqQVV7c#A#B"), sizeof(PadData)},
+        {find_import(s, "gjP9-KQzoUk#A#B"), sizeof(ControllerInfo)},
+        {find_import(s, "yFVnOdGxvZY#A#B"), 2},
+    };
+    for (size_t i = 0; i < sizeof pad / sizeof *pad; ++i)
+        if (!pad[i][0] || call_guest(s, pad[i][0], 1, end - pad[i][1] + 1) ||
+            !reached_return(s) || s->active->cpu.state.gpr[0] != (uint32_t)BB_PAD_INVALID_ARGUMENT)
+            return 0;
+    memset(buffer, 0, 168);
+    puts("ARM64 GPU: verified marker and shader packets and rejected invalid guest buffers");
+    return 1;
+}
+#endif
+
 static int verify_instruction_budget(Startup *s) {
     /* movabs rax, yield; call rax; [host import]; movabs rax, avx; jmp rax;
        [translated AVX]. The budget must span both engine interruptions. */
@@ -2062,7 +2437,46 @@ static int verify_instruction_budget(Startup *s) {
         execute_guest_bounded(s, start, end, 6) || s->main.instructions != 6 ||
         s->active->cpu.state.rip != end || s->avx_calls != before + 1 ||
         s->active->cpu.state.gpr[4] != sp) return 0;
-    puts("Instruction budget probe verified exact limits across import and AVX handoffs");
+    /* Stop inside a batched REP, then resume at the same guest address. */
+    const unsigned char stos[] = {0xf3, 0x48, 0xab};
+    const uint64_t dest = BB_AOT_SCRATCH_BASE + 832;
+    uint64_t *g = s->active->cpu.state.gpr;
+    if (write_fixture(s, start, stos, sizeof stos)) return 0;
+    g[0] = 42;
+    g[1] = 5;
+    g[7] = dest;
+    if (execute_guest_bounded(s, start, start + sizeof stos, 3) != BB_STEP_LIMIT ||
+        s->main.instructions != 3 || s->active->cpu.state.rip != start ||
+        g[1] != 2 || g[7] != dest + 24 || load64(s->scratch + 848) != 42 ||
+        load64(s->scratch + 856) != 0 ||
+        execute_guest_bounded(s, start, start + sizeof stos, 2) ||
+        s->main.instructions != 2 || g[1] || g[7] != dest + 40 || load64(s->scratch + 864) != 42) return 0;
+    memset(s->scratch + 832, 0, 40);
+    puts("Instruction budget probe verified exact limits across import and AVX handoffs and REP stores");
+    return 1;
+}
+
+static int verify_file_status(Startup *s) {
+    const uint64_t posix_stat = find_import(s, "E6ao34wPw+U#I#J");
+    const uint64_t kernel_stat = find_import(s, "eV9wAD2riIA#p#J");
+    const uint64_t path = BB_AOT_SCRATCH_BASE + 64; /* /app0/eboot.bin */
+    const uint64_t out = BB_AOT_SCRATCH_BASE + sizeof s->scratch - sizeof(BbGuestStat);
+    if (!posix_stat || !kernel_stat) return 0;
+    BbGuestStat status;
+    unsigned char *slot = s->scratch + sizeof s->scratch - sizeof status;
+    const int32_t saved = load_guest_errno(s);
+    store_guest_errno(s, 42);
+    if (call_guest(s, kernel_stat, path, out + 1) || !reached_return(s) ||
+        (uint32_t)s->active->cpu.state.gpr[0] != ORBIS_EFAULT || load_guest_errno(s) != 42 ||
+        call_guest(s, posix_stat, path, out + 1) || !reached_return(s) ||
+        s->active->cpu.state.gpr[0] != UINT64_MAX || load_guest_errno(s) != 14 ||
+        call_guest(s, posix_stat, path, out) || !reached_return(s) || s->active->cpu.state.gpr[0])
+        return 0;
+    memcpy(&status, slot, sizeof status);
+    memset(slot, 0, sizeof status);
+    store_guest_errno(s, saved);
+    if (status.size <= 0) return 0;
+    puts("File probe verified POSIX stat and distinct kernel and POSIX errors");
     return 1;
 }
 
@@ -2076,6 +2490,56 @@ static int verify_system_param_output(Startup *s) {
             (uint32_t)s->active->cpu.state.gpr[0] != (uint32_t)BB_SYSTEM_PARAMETER_ERROR)
             return 0;
     }
+    /* Invalid outputs must leave the one-shot login event for eboot. */
+    const uint64_t out = BB_AOT_SCRATCH_BASE + sizeof s->scratch - 4;
+    const uint64_t bad[][3] = {
+        {find_import(s, "yH17Q6NWtVg#D#E"), out, (uint32_t)BB_USER_INVALID_ARGUMENT},
+        {find_import(s, "fPhymKNvK-A#D#E"), out, (uint32_t)BB_USER_INVALID_ARGUMENT},
+        {find_import(s, "M1Gma1ocrGE#n#o"), entry, (uint32_t)BB_PLAYGO_BAD_POINTER},
+        {find_import(s, "ts6GlZOKRrE#n#o"), out, (uint32_t)BB_PLAYGO_BAD_POINTER},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i)
+        if (!bad[i][0] || call_guest(s, bad[i][0], bad[i][1], 0) || !reached_return(s) ||
+            s->active->cpu.state.gpr[0] != bad[i][2]) return 0;
+    const uint64_t initial = find_import(s, "CdWp0oHWGr0#D#E");
+    unsigned char *slot = s->scratch + sizeof s->scratch - 4;
+    if (!initial || call_guest(s, initial, out, 0) || !reached_return(s) ||
+        s->active->cpu.state.gpr[0] || memcmp(slot, &(int32_t){1}, 4)) return 0;
+    memset(slot, 0, 4);
+    puts("Offline service probe verified user ID and rejected invalid UserService and PlayGo buffers");
+    return 1;
+}
+
+static int verify_posix_attributes(Startup *s) {
+    const uint64_t slot = BB_AOT_SCRATCH_BASE + 768;
+    unsigned char *data = s->scratch + 768;
+    const uint64_t init = find_import(s, "wtkt-teR1so#I#J");
+    const uint64_t stack = find_import(s, "2Q0z6rnBrTE#I#J");
+    const uint64_t detach = find_import(s, "E+tyo3lp5Lw#I#J");
+    const uint64_t param = find_import(s, "euKRgm0Vn2M#I#J");
+    const uint64_t destroy = find_import(s, "zHchY8ft5pk#I#J");
+    /* POSIX callers expect positive errno even for rejected guest handles. */
+    const uint64_t cases[][3] = {
+        {init, 0, 0}, {stack, 1024, 22}, {stack, 65536, 0},
+        {detach, 1, 0}, {param, 0, 22}, {param, slot + 8, 0},
+    };
+    store64(data + 8, 600);
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        if (!cases[i][0] || call_guest(s, cases[i][0], slot, cases[i][1]) ||
+            !reached_return(s) || s->active->cpu.state.gpr[0] != cases[i][2]) return 0;
+    }
+    const uint64_t token = load64(data);
+    HostHandle *h = handle(s, token, THREAD_ATTR);
+    BbThreadOptions options;
+    if (!h || runtime_thread_options(h->pointer, &options) || options.stack != 65536 ||
+        !options.detached || options.priority != 600 || !destroy ||
+        call_guest(s, destroy, slot, 0) || !reached_return(s) || s->active->cpu.state.gpr[0] ||
+        load64(data) || handle(s, token, THREAD_ATTR)) return 0;
+    store64(data, token);
+    if (call_guest(s, stack, slot, 65536) || !reached_return(s) || s->active->cpu.state.gpr[0] != 22)
+        return 0;
+    memset(data, 0, 16);
+    puts("POSIX thread probe verified attributes, errno and stale handles");
     return 1;
 }
 
@@ -2258,8 +2722,8 @@ int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions, const BbGpu
     }
     s.stack = mmap(NULL, STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     s.decoder = bb_decoder_create();
-    if (s.stack == MAP_FAILED || !s.decoder || !map_guest(&s) || !bb_aot_memory_attach()) {
-        fputs("ARM64 guest state or memory setup failed\n", stderr);
+    if (s.stack == MAP_FAILED || !s.decoder || !map_guest(&s)) {
+        fputs("ARM64 guest state setup failed\n", stderr);
         goto done;
     }
     const uint64_t leaf = AOT_BASE + AOT_LIBC_FINISH;
@@ -2277,11 +2741,27 @@ int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions, const BbGpu
         fputs("ARM64 GPU initialization failed\n", stderr);
         goto done;
     }
+    if (gpu && !bb_aot_gpu_fault_install()) {
+        fputs("ARM64 GPU page tracking setup failed\n", stderr);
+        goto done;
+    }
+#endif
+    /* Choose an arena free in both processes after the GPU reports its map. */
+    if (!bb_aot_memory_attach()) {
+        fputs("ARM64 guest arena setup failed\n", stderr);
+        goto done;
+    }
+#ifdef BB_AOT_GPU
     if (gpu) bbgpu_register_kernel();
+    if (gpu && !verify_gpu_commands(&s)) {
+        fputs("ARM64 GPU command probe failed\n", stderr);
+        goto done;
+    }
 #endif
     if (!verify_x87(&s) || !verify_finalizers(&s) || !bb_aot_memory_verify(gpu != NULL) ||
         !verify_sync(&s) || !verify_once(&s) || !verify_avx_handoff(&s) || !verify_instruction_budget(&s) ||
-        !verify_threads(&s) || !verify_system_param_output(&s)) {
+        !verify_posix_attributes(&s) || !verify_threads(&s) || !verify_system_param_output(&s) ||
+        !verify_file_status(&s)) {
         fputs("ARM64 compatibility instruction, callback or memory probe failed\n", stderr);
         goto done;
     }
@@ -2313,6 +2793,24 @@ int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions, const BbGpu
     report_stop(&s, "eboot", err);
     printf("eboot main thread instructions: %" PRIu64 "\n", s.main.instructions);
 #ifdef BB_AOT_GPU
+    if (s.video_handle > 0) {
+        runtime_pad_report();
+        printf("ARM64 GPU: %" PRIu64 " page tracking faults handled\n", bb_aot_gpu_fault_count());
+        _Alignas(8) unsigned char status[BB_VIDEOOUT_FLIP_STATUS_BYTES];
+        int32_t (ABI *get_flip)(int32_t, void *) = (void *)bbgpu_resolve("SbU3dwp80lQ#C#D");
+        /* A pending first flip can finish on the remote presenter just after
+         * guest execution stops. Only report completed flips from VideoOut. */
+        const uint64_t until = runtime_wait_clock() + UINT64_C(1000000000);
+        while (get_flip && !get_flip(s.video_handle, status)) {
+            if (!s.requested_flips || load64(status) || runtime_wait_clock() >= until) {
+                printf("ARM64 GPU: %" PRIu64 " graphics submissions, %" PRIu64
+                       " submit-done calls, %" PRIu64 " completed VideoOut flips\n",
+                       s.gfx_submissions, s.submitted_frames, load64(status));
+                break;
+            }
+            nanosleep(&(struct timespec){.tv_nsec = 5000000}, NULL);
+        }
+    }
     for (size_t i = 0; i < BB_GPU_GNM_MAX_COMPUTE_QUEUES; ++i) {
         if (!s.compute_queues[i].dwords || !s.compute_queues[i].signalled) continue;
         const uint32_t *cursor = (const uint32_t *)bb_aot_memory_span(s.compute_queues[i].read_ptr,
@@ -2352,6 +2850,9 @@ done:
     pthread_mutex_destroy(&s.gate);
     free(s.imports);
     bb_aot_memory_detach();
+#ifdef BB_AOT_GPU
+    if (gpu) bb_aot_gpu_fault_restore();
+#endif
     if (s.stack != MAP_FAILED) munmap(s.stack, STACK_SIZE);
     free(s.handles);
     return result;

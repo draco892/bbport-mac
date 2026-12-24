@@ -202,6 +202,68 @@ static void check_strings(void) {
     permissions = 3;
 }
 
+static void check_stos_batches(void) {
+    static const unsigned char code[][3] = {
+        {0xf3, 0xaa}, {0xf3, 0xab}, {0xf3, 0x66, 0xab}, {0xf3, 0x48, 0xab},
+    };
+    const uint64_t values[] = {0, UINT64_C(0xabababababababab), UINT64_C(0x123456789abcdef0)};
+    for (unsigned i = 0; i < sizeof code / sizeof *code; ++i)
+    for (unsigned j = 0; j < sizeof values / sizeof *values; ++j) {
+        /* Compare both a partial slice and its remainder, with unaligned RDI. */
+        const unsigned length = i < 2 ? 2 : 3;
+        BbAotCpu batched = {.state = {.rip = 0x1000, .rflags = 0xad7}};
+        batched.state.gpr[0] = values[j];
+        batched.state.gpr[1] = 7;
+        batched.state.gpr[7] = BASE + 1;
+        BbAotCpu single = batched;
+        unsigned char reference[sizeof words];
+        memset(words, 0x55, sizeof words);
+        memset(reference, 0x55, sizeof reference);
+        for (unsigned slice = 0; slice < 2; ++slice) {
+            const uint64_t steps = bb_aot_batch_stos(&batched, code[i], length, span, words, slice ? 10 : 3);
+            assert(steps == (slice ? 4 : 3));
+            for (uint64_t k = 0; k < steps; ++k)
+                assert(bb_aot_step(decoder, &single, code[i], length, span, reference) == BB_STEP_OK);
+            assert(!memcmp(&batched.state, &single.state, sizeof single.state));
+            assert(!memcmp(words, reference, sizeof words));
+        }
+        assert(batched.state.rip == 0x1000 + length);
+    }
+
+    BbAotCpu trial = {.state = {.rip = 0x1000, .rflags = 0x202}};
+    uint64_t *g = trial.state.gpr;
+    g[1] = 2;
+    g[7] = BASE + sizeof words - 8;
+    const BbAotCpu before = trial;
+    memset(words, 0x44, sizeof words);
+    assert(!bb_aot_batch_stos(&trial, code[3], 3, span, words, 2)); /* crosses mapping */
+    assert(!memcmp(&trial.state, &before.state, sizeof trial.state));
+    assert(words[7] == UINT64_C(0x4444444444444444));
+    assert(bb_aot_step(decoder, &trial, code[3], 3, span, words) == BB_STEP_OK);
+    assert(bb_aot_step(decoder, &trial, code[3], 3, span, words) == BB_STEP_WRITE);
+    assert(trial.state.rip == 0x1000 && !words[7] && g[1] == 1 && g[7] == BASE + sizeof words);
+
+    g[7] = BASE;
+    g[1] = 2;
+    assert(!bb_aot_batch_stos(&trial, code[3], 2, span, words, 2)); /* truncated */
+    assert(!bb_aot_batch_stos(&trial, code[3], 3, span, words, 0));
+    permissions = 1;
+    assert(!bb_aot_batch_stos(&trial, code[3], 3, span, words, 2));
+    permissions = 3;
+    trial.state.rflags |= 0x400;
+    assert(!bb_aot_batch_stos(&trial, code[3], 3, span, words, 2));
+    trial.state.rflags &= ~0x400;
+    trial.state.rip = BASE + 10;
+    assert(!bb_aot_batch_stos(&trial, code[3], 3, span, words, 2));
+    trial.state.rip = 0x1000;
+    memcpy(words + 1, code[3], 3);
+    assert(!bb_aot_batch_stos(&trial, (const unsigned char *)(words + 1), 3, span, words, 2));
+    assert(g[1] == 2 && g[7] == BASE && words[0] == UINT64_C(0x4444444444444444));
+    g[1] = 0;
+    assert(!bb_aot_batch_stos(&trial, code[3], 3, span, words, 2));
+    assert(trial.state.rip == 0x1000 && g[7] == BASE);
+}
+
 static void check_dispatch(void) {
     uint64_t *g = cpu.state.gpr;
     const uint64_t flags = cpu.state.rflags;
@@ -220,6 +282,17 @@ static void check_dispatch(void) {
     assert(g[0] == 1 && g[3] == 0x68747541);
     STEP("\x0f\xa2");
     assert((g[2] & (1u << 26)) && !g[1] && cpu.state.rflags == flags);
+
+    assert(bb_aot_tsc_frequency() > 0);
+    uint64_t before = bb_aot_read_tsc();
+    STEP("\x0f\x31"); /* rdtsc */
+    const uint64_t stamp = (g[2] << 32) | g[0];
+    assert(g[2] <= UINT32_MAX && g[0] <= UINT32_MAX && stamp >= before);
+    g[1] = UINT64_MAX;
+    STEP("\x0f\x01\xf9"); /* rdtscp */
+    const uint64_t ordered = (g[2] << 32) | g[0];
+    assert(ordered >= stamp && ordered <= bb_aot_read_tsc());
+    assert(!g[1] && cpu.state.rflags == flags);
 }
 
 int main(void) {
@@ -231,6 +304,7 @@ int main(void) {
     check_rotates();
     check_memory();
     check_strings();
+    check_stos_batches();
     check_dispatch();
     bb_decoder_destroy(decoder);
     return 0;

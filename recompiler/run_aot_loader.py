@@ -29,11 +29,11 @@ AVX_PROBE_REDUCTION = 51
 AVX_PROBE_CODE = bytes.fromhex('c5 ed ef d3 c4 e2 7d 18 27 c5 f1 6c c0 c5 f8 77 c3 '
                               'c4 e3 7d 18 c2 01 c4 e3 7d 19 c1 01 c4 c1 79 fe d8 c3 '
                               'c5 fc c6 ea e4 c5 ff 7c f2 c4 e3 7d 18 3f 01 c3 '
-                              'c5 f1 76 1f c5 f8 12 c8 c4 e2 79 02 c0 c5 e8 c2 e2 04 c3')
+                              'c5 f1 76 1f c5 f8 12 c8 c4 e2 79 02 c0 c5 e8 c2 e2 04 c5 ea c2 f6 06 c3')
 AVX_PROBE_SITES = (0, 4, 9, 13, AVX_PROBE_HALVES, AVX_PROBE_HALVES + 6, AVX_PROBE_HALVES + 12,
                    AVX_PROBE_MIXER, AVX_PROBE_MIXER + 5, AVX_PROBE_MIXER + 9,
                    AVX_PROBE_REDUCTION, AVX_PROBE_REDUCTION + 4, AVX_PROBE_REDUCTION + 8,
-                   AVX_PROBE_REDUCTION + 13)
+                   AVX_PROBE_REDUCTION + 13, AVX_PROBE_REDUCTION + 18)
 # Functions containing AVX sites selected for native translation during startup.
 EBOOT_AVX_BLEND_SITES = (0x103279b, 0x2018028, 0x4e1cc1, 0x1a08021, 0x1d28d67)
 EBOOT_AVX_MEMORY_SITES = (0x20b87de, 0x27f70de, 0xd12087, 0xd15ba9, 0xe1623d, 0xe14ad1, 0x27eb47a,
@@ -50,7 +50,8 @@ EBOOT_AVX_ADD_SITE = 0x1a86a69
 EBOOT_AVX_TEXTURE_REDUCTION = 0x216c8d9
 EBOOT_AVX_RESOURCE_FP = (0x22dd174, 0x22dd659, 0x22dd831, 0x22ddbe6, 0x22ddf2e, 0x22de2d6,
                         0x22e09d6, 0x22e3517, 0x22e5f12)
-RESOURCE_FP_SOURCES = ('avx_fp', 'avx_logic', 'avx_not_equal_ps')
+RESOURCE_FP_SOURCES = ('avx_fp', 'avx_logic', 'avx_predicate')
+EBOOT_AVX_PREDICATE_SITE = 0xbdb197
 EBOOT_AVX_BROADCAST_SITE = 0xd8465d
 LIBC_AVX_HALVES_SITE = 0xe539
 
@@ -88,6 +89,7 @@ def avx_fragments(game, modules):
         startup_paths = ({**dict.fromkeys(memory_sites, YMM_MEMORY_OPS),
                           EBOOT_AVX_UNPACK_SITE: ('avx_unpack_low_qwords',),
                           EBOOT_AVX_ADD_SITE: ('avx_add_dwords',),
+                          EBOOT_AVX_PREDICATE_SITE: ('avx_predicate',),
                           EBOOT_AVX_TEXTURE_REDUCTION: ('avx_equal_dwords', 'avx_add_dwords', 'avx_move_high',
                                                         'avx_hadd_dwords'),
                           **dict.fromkeys(EBOOT_AVX_RESOURCE_FP, (*RESOURCE_FP_SOURCES, 'avx_blend')),
@@ -147,6 +149,12 @@ def startup_timeout(env):
     return int(env.get('BB_AOT_BOOT_SECONDS', '150')) + 25
 
 
+def gpu_flip_observed(output):
+    """A submitted buffer or a successful window close alone cannot verify a flip."""
+    return re.search(r'ARM64 GPU: [1-9][0-9]* graphics submissions, [0-9]+ submit-done calls, '
+                     r'[1-9][0-9]* completed VideoOut flips\b', output) is not None
+
+
 def run(game, out, *, startup=False, gpu=False, build_only=False):
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         raise ValueError('use native Python on Apple Silicon')
@@ -160,7 +168,7 @@ def run(game, out, *, startup=False, gpu=False, build_only=False):
     gpu_library = gpu_process.with_name('libbbgpu.dylib')
     if gpu and not (gpu_process.is_file() and gpu_library.is_file()):
         raise ValueError('ARM64 GPU artifacts are required; run bash tools/macos/build_gpu_native.sh')
-    gpu_inputs = ['-DBB_AOT_GPU', TOP / 'src/runtime_pad.c',
+    gpu_inputs = ['-DBB_AOT_GPU', TOP / 'src/aot_gpu_fault.c', TOP / 'src/runtime_pad.c',
                   TOP / 'src/runtime_toypad.c', gpu_library, '-Wl,-rpath,' + str(gpu_library.parent)] if gpu else []
     code, plt, name, call_pc, offsets = selection(game / 'sce_module/libSceFios2.prx')
     out.mkdir(parents=True, exist_ok=True)
@@ -270,7 +278,8 @@ def run(game, out, *, startup=False, gpu=False, build_only=False):
                         TOP / 'src/runtime_sema.c', TOP / 'src/runtime_time.c',
                         TOP / 'src/runtime_content.c', TOP / 'src/runtime_file.c',
                         TOP / 'src/runtime_rewatch.c',
-                        TOP / 'src/runtime_startup_services.c', TOP / 'src/runtime_signal.c',
+                        TOP / 'src/runtime_startup_services.c', TOP / 'src/runtime_playgo.c',
+                        TOP / 'src/runtime_signal.c',
                         TOP / 'src/runtime_ajm.c', TOP / 'src/runtime_audio.c', *atrac_objects,
                         TOP / 'src/runtime_memory.c', TOP / 'src/runtime_imports.c',
                         *translated, folder / decoder_library, '-Wl,-rpath,@loader_path', sdl,
@@ -309,8 +318,11 @@ def run(game, out, *, startup=False, gpu=False, build_only=False):
                            'Translated module tail calls: 1', 'Entering eboot on ARM64',
                            'Direct-memory probe verified aliases, protection, unmap and release',
                            'AVX handoff verified',
-                           'Instruction budget probe verified exact limits across import and AVX handoffs',
+                           'Instruction budget probe verified exact limits across import and AVX handoffs and REP stores',
                            'Startup mutex probe verified self-lock detection and recursive release',
+                           'POSIX thread probe verified attributes, errno and stale handles',
+                           'Offline service probe verified user ID and rejected invalid UserService and PlayGo buffers',
+                           'File probe verified POSIX stat and distinct kernel and POSIX errors',
                            'Guest thread probe verified stack, TLS, blocking waits and join',
                            'Guest errno probe verified independent main and worker values',
                            'Runtime: UserService initialized (user 1 logged in)',
@@ -324,8 +336,9 @@ def run(game, out, *, startup=False, gpu=False, build_only=False):
                            'Runtime: audio port 0 opened',
                            'Runtime: audio port 8 opened')
             checkpoints += (('GPU process: native GPU core ready (page size', 'ARM64 GPU: registered compute queue',
+                             'ARM64 GPU: verified marker and shader packets and rejected invalid guest buffers',
                              'ARM64 GPU: opened VideoOut port', 'ARM64 GPU: registered 3 display buffers',
-                             'ARM64 GPU: signalled compute queue')
+                             'ARM64 GPU: signalled compute queue', 'Runtime: PlayGo initialized;')
                             if gpu else ('CPU and GPU memory mirrors received the same mapping changes',))
             missing = [line for line in checkpoints if line not in output]
             if missing:
@@ -333,6 +346,9 @@ def run(game, out, *, startup=False, gpu=False, build_only=False):
             if result.returncode not in (0, 2):
                 raise ValueError(f'ARM64 startup stopped after the checkpoints (exit {result.returncode}); '
                                  f'see {out / "startup.log"}')
+            if gpu and not gpu_flip_observed(output):
+                raise ValueError(f'ARM64 startup did not confirm a graphics submission and VideoOut flip; '
+                                 f'see {startup_log}')
 
 
 def main():

@@ -78,6 +78,17 @@ class CpuAuditTests(unittest.TestCase):
 
 @unittest.skipUnless(find_spec('capstone'), 'requires Capstone')
 class AotLoaderTests(unittest.TestCase):
+    def test_graphics_probe_needs_submission_and_videoout_confirmation(self):
+        from run_aot_loader import gpu_flip_observed
+
+        request = 'ARM64 GPU: first graphics flip requested for buffer 0\n'
+        summary = 'ARM64 GPU: {} graphics submissions, 1 submit-done calls, {} completed VideoOut flips\n'
+        self.assertFalse(gpu_flip_observed(request + 'Window: closed (quit): the game ends\n'))
+        self.assertFalse(gpu_flip_observed(request + summary.format(3, 0)))
+        self.assertFalse(gpu_flip_observed(summary.format(0, 1)))
+        self.assertTrue(gpu_flip_observed(request + summary.format(3, 1)))
+        self.assertTrue(gpu_flip_observed(summary.format(104, 20)))
+
     def test_instruction_limit_is_independent_of_timeout(self):
         from run_aot_loader import startup_timeout
 
@@ -126,3 +137,16 @@ class AotLoaderTests(unittest.TestCase):
         # The candidate prefix is inside MOVABS's immediate, off an instruction boundary.
         code = bytes.fromhex('48 b8 c4 e3 7d 18 05 00 00 00 c5 fc 29 44 24 20 c3')
         self.assertEqual(self.fragments(code), {})
+
+    def test_comparisons_selected_at_function_boundaries(self):
+        import run_aot_loader as loader
+
+        # A scalar compare aliases the right source. Select the second
+        # compare in the same range, but ignore the adjacent function.
+        compare = bytes.fromhex('c5 e2 c2 e4 06')
+        other = bytes.fromhex('c5 f2 c2 d0 01')
+        with patch.object(loader, 'EBOOT_AVX_PREDICATE_SITE', 0x1000):
+            sites = self.fragments(compare + other + b'\xc3', other + b'\xc3')
+        self.assertEqual(set(sites), {0x1000, 0x1005})
+        self.assertEqual([s.amount for s in sites.values()], [6, 1])
+        self.assertTrue(all(s.op == 'avx_predicate' and s.scalar for s in sites.values()))

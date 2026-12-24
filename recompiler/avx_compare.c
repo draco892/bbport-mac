@@ -25,3 +25,15 @@ uint64_t bb_avx_compare(uint64_t a, uint64_t b, uint32_t width, uint32_t signali
     if ((a ^ b) & sign) return (a & sign) != 0;
     return a & sign ? a > b : a < b;
 }
+
+/* CMP / VCMP return a lane mask. Predicates 16..31 repeat the truth tables
+ * of 0..15 with the opposite behavior for quiet NaNs. Both the interpreter
+ * and translated code use the same integer comparison and guest MXCSR. */
+uint64_t bb_avx_predicate(uint64_t a, uint64_t b, uint32_t width, uint32_t predicate, uint32_t *mxcsr) {
+    /* Mask bits in order: equal, less, greater, unordered. */
+    static const uint8_t masks[] = {1, 2, 3, 8, 14, 13, 12, 7, 9, 10, 11, 0, 6, 5, 4, 15};
+    const unsigned signaling = (UINT32_C(0x99996666) >> (predicate & 31)) & 1;
+    const uint64_t flags = bb_avx_compare(a, b, width, signaling, mxcsr);
+    const unsigned bit = flags == 0x45 ? 8 : flags == 0x40 ? 1 : flags ? 2 : 4;
+    return (masks[predicate & 15] & bit) ? UINT64_MAX : 0;
+}

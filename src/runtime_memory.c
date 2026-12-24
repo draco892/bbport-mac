@@ -846,17 +846,33 @@ void runtime_memory_reserve(void) {
     if (bb_reserve_arena(USER_MIN,USER_MAX)) exit(21);
 #endif
 }
-int runtime_memory_set_guest_arena(uintptr_t base, uint64_t size) {
-    if (base<BB_LOW_MAX || base>=USER_MAX || !size || size>USER_MAX-base ||
-        base%PAGE || size%PAGE) return -1;
+void *runtime_memory_reserve_guest_arena(uint64_t size) {
+    if (!size || size%PAGE || size>USER_MAX-USER_MIN) return NULL;
+    void *arena=NULL;
     write_lock();
-    const int available=!vma_count && !guest_arena_end;
-    if (available) {
-        guest_arena_base=base;
-        guest_arena_end=base+size;
+    if (guest_arena_end) goto done;
+    for (size_t i=0;i<vma_count;++i) if (vmas[i].kind!=KIND_RESERVED) goto done;
+    /* The GPU's exclusions are in the VMA table. The CPU's own allocations
+     * are known only to mmap, which can return a different address from our
+     * hint. Check that address against the GPU too before taking ownership. */
+    uintptr_t hint=USER_MIN;
+    while ((hint=find_free(hint,size,PAGE))) {
+        void *region=mmap((void *)hint,size,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
+        if (region==MAP_FAILED) break;
+        const uintptr_t base=(uintptr_t)region;
+        if (base>=USER_MIN && base<=USER_MAX-size && !(base%PAGE) && !overlaps(base,base+size,0)) {
+            guest_arena_base=base;
+            guest_arena_end=base+size;
+            arena=region;
+            break;
+        }
+        munmap(region,size);
+        if (base<=hint || base>USER_MAX-size) break;
+        hint=base;
     }
+done:
     write_unlock();
-    return available ? 0 : -1;
+    return arena;
 }
 void *runtime_low_map(size_t size, int prot) {
 #ifdef _WIN32
@@ -986,7 +1002,8 @@ int runtime_memory_exclude(uintptr_t start, uintptr_t end) {
     if (end>USER_MAX) end=USER_MAX;
     if (start>=end) return 0;
     write_lock();
-    const int ok=!overlaps(start,end,0) && !vma_insert(vma_index(start),(Vma){start,end,KIND_RESERVED,0,0,0,0});
+    const int ok=(!guest_arena_end || end<=guest_arena_base || start>=guest_arena_end) &&
+                 !overlaps(start,end,0) && !vma_insert(vma_index(start),(Vma){start,end,KIND_RESERVED,0,0,0,0});
     write_unlock();
     return ok ? 0 : -1;
 }

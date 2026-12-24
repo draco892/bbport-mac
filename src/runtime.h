@@ -39,8 +39,9 @@ void runtime_memory_report(void);
 void runtime_memory_reserve(void);
 int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
 int runtime_memory_vma_info(uintptr_t address, int *prot, int *type, uintptr_t *end);
-/* A guest CPU engine may restrict the runtime to a host range it reserved. */
-int runtime_memory_set_guest_arena(uintptr_t base, uint64_t size);
+/* Reserve the translated CPU's arena after the GPU reports its address ranges. */
+int runtime_memory_exclude(uintptr_t start, uintptr_t end);
+void *runtime_memory_reserve_guest_arena(uint64_t size);
 enum { MIRROR_MAP, MIRROR_UNMAP, MIRROR_PROTECT };
 typedef void (*MirrorHook)(int op, uintptr_t address, uint64_t size, uint64_t phys,
                            int kind, int prot, int type, int shared);
@@ -99,9 +100,18 @@ int runtime_content_read_profile(const char *path);
 uintptr_t runtime_content_resolve(const char *name);
 void runtime_content_report(void);
 ABI int32_t runtime_user_initialize(const void *params);
+#define BB_USER_INVALID_ARGUMENT ((int32_t)0x80960005)
+ABI int32_t runtime_user_terminate(void);
+ABI int32_t runtime_user_initial(int32_t *id);
+ABI int32_t runtime_user_list(int32_t *ids);
+ABI int32_t runtime_user_name(int32_t id, char *name, uint64_t size);
+ABI int32_t runtime_user_event(int32_t *event);
 ABI int32_t runtime_common_dialog_initialize(void);
 #define BB_SYSTEM_PARAMETER_ERROR ((int32_t)0x80A10003)
 ABI int32_t runtime_system_param_get_int(int32_t id, int32_t *value);
+ABI int32_t runtime_system_status(unsigned char *status);
+ABI int32_t runtime_system_event(void *event);
+ABI int32_t runtime_hide_splash(void);
 ABI int32_t runtime_np_set_content_restriction(const void *restriction);
 ABI int32_t runtime_offline_service_create(void);
 ABI int32_t runtime_offline_net_initialize(void);
@@ -111,6 +121,15 @@ ABI int32_t runtime_offline_http_set_nonblock(int32_t id, int32_t enabled);
 ABI int32_t runtime_offline_http_create_epoll(int32_t ctx, void **handle);
 ABI int32_t runtime_offline_http_add_header(int32_t id, const char *name, const char *value, uint32_t mode);
 ABI int32_t runtime_offline_http_wait(void *handle, void *events, int32_t max, int64_t timeout_us);
+#define BB_PLAYGO_BAD_HANDLE ((int32_t)0x80B20009)
+#define BB_PLAYGO_BAD_POINTER ((int32_t)0x80B2000A)
+#define BB_PLAYGO_BAD_SIZE ((int32_t)0x80B2000B)
+#define BB_PLAYGO_BAD_CHUNK ((int32_t)0x80B2000C)
+ABI int32_t runtime_playgo_init(const void *params);
+ABI int32_t runtime_playgo_open(int32_t *handle, const void *param);
+ABI int32_t runtime_playgo_chunk_ids(int32_t handle, uint16_t *ids, uint32_t count, uint32_t *out);
+ABI int32_t runtime_playgo_locus(int32_t handle, const uint16_t *ids, uint32_t count, int8_t *loci);
+ABI int32_t runtime_playgo_speed(int32_t handle, int32_t speed);
 /* An import names `nid`: the NID alone decides (the hash of the symbol's name), whatever library
  * letters the game's import carries (pthread_mutex_lock is libScePosix's in one game, libkernel's
  * in another). */

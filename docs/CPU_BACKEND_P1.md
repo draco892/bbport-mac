@@ -117,6 +117,8 @@ byte comparison. This is correctness evidence for the stated subset only.
 - [x] The ARM64 startup bridges read-write locks, semaphores, POSIX mutex and
   condition-variable operations, and thread attributes. A probe verifies the
   guest callback used by scePthreadOnce.
+- [x] ARM64 startup submits graphics commands and records a VideoOut flip
+  with the native GPU process on CUSA03173.
 - [ ] General SIMD/FP coverage and integration with full guest state, including
   remaining instructions, registers, conversions/comparisons and unmasked traps.
 - [ ] Atomics and an explicit strategy for x86 memory ordering on ARM64.
@@ -225,8 +227,10 @@ out/cpu-real-tools/bin/python recompiler/run_aot_loader.py \
   --game-dir asset/CUSA03173 --out out/cpu-aot-loader-gpu --startup --gpu
 ```
 
-The script selects the ARM64 GPU artifacts and Vulkan driver and checks that
-the game opens VideoOut, registers three buffers and signals its compute queue.
+The script selects the ARM64 GPU artifacts and Vulkan driver. It checks that
+the game opens VideoOut, registers three buffers, signals its compute queue,
+submits graphics commands and records a nonzero VideoOut flip count.
+Closing the window before the summary is printed leaves the flip unverified.
 To build the renderer and loader in a fresh directory without launching, run
 the following commands in the repository root. They preserve older builds.
 
@@ -263,7 +267,13 @@ The loader charges each guest instruction before dispatch. Interrupted slices
 retain their counts across host imports, callbacks, AVX handoffs and worker
 switches. A startup probe runs a sequence containing a thread yield and an
 AOT instruction. Five steps must stop immediately before the AOT instruction
-and six must reach its end. Module initializers and preflight probes retain
+and six must reach its end. A second check stops after three of five repeated
+stores and resumes for exactly two more. Forward `REP STOS` in the linked
+image can execute in batches up to the next clock check, worker scheduling
+point or instruction limit. The interpreter retains single stepping for
+backwards stores, code overlap and inaccessible spans, so the first invalid
+store still faults at the correct guest address.
+Module initializers and preflight probes retain
 their separate limits of 3,000,000 instructions and five seconds per call.
 
 The runner writes renderer and loader diagnostics to `startup.log`. Main
@@ -278,7 +288,10 @@ path of `bb-gpu` and `BB_GPU_DEPS` to the ARM64 dependency prefix.
 
 The startup executes the original direct-memory allocation and mapping for
 eboot, using the same runtime allocator as the x86 process. CPU accesses check
-the guest permissions of each mapping. Mapping changes invalidate cached
+the guest permissions of each mapping. In GPU mode the loader first obtains
+the renderer's address ranges. It checks the actual address returned by
+`mmap` for the entire 16 GiB guest arena and retries past any GPU overlap.
+Mapping changes invalidate cached
 spans independently of the GPU listener. The memory probe covers physical aliases, protection
 changes and queries, unmap, and direct-memory release. It checks that the GPU
 and CPU mapping listeners see the same changes. The observed run initializes
@@ -291,11 +304,24 @@ workers, initializes AJM in `MOMainThread`, and starts the FMOD mixer,
 output, and streaming workers.
 The loader supports opening ports, setting volume and submitting samples.
 It copies guest audio buffers before releasing the CPU engine for pacing.
-Basic file operations use the existing virtual file system with checked
-guest paths and buffers.
+File operations use the existing virtual file system with checked guest
+paths and buffers. A probe reads `/app0/eboot.bin` metadata and verifies
+that a truncated output makes POSIX `stat` return -1 with guest `errno`
+set to EFAULT while `sceKernelStat` returns the kernel error code.
+
+PlayGo reads the chunk count from `/app0/sce_sys/playgo-chunk.dat`. The
+offline provider reports the chunks as locally installed and assumes a single
+chunk if the header is missing or incomplete. The ARM64 and x86 loaders share
+this implementation and the single-user login, name and event services.
+An invalid event buffer is rejected before it can consume a login event.
+GPU builds use SDL for the controller and keyboard. The bridge validates
+the 120-byte input state, 28-byte controller information and two vibration
+bytes against the guest mappings before calling the input provider.
 
 Each guest worker has a host pthread, an x86 register context, a separate
-guarded guest stack, and a fresh copy of the static TLS templates. The workers
+guarded guest stack, and a fresh copy of the static TLS templates. The
+address selects a 32 MiB worker slot directly, followed by a bounds check
+on the specific stack or TLS mapping. The workers
 take turns under a shared execution lock and release it during blocking
 waits. Guest affinity and priority are stored as runtime attributes. The
 thread probe checks the guest TLS pointers, stack and handle, waits on a
@@ -326,6 +352,12 @@ source differ and keeps the game's ring indices intact.
 Several FMOD startup routines use AOT floating-point arithmetic with guest
 MXCSR handling. The AVX probe checks the results of `VSHUFPS`, `VHADDPS`, and
 the memory-source form of `VINSERTF128` across both halves of a YMM register.
+The interpreter and LLVM backend share the 32 comparison predicates for
+`VCMPSS`, `VCMPSD`, `VCMPPS` and `VCMPPD`, including masked NaN handling.
+The interpreter decodes the predicate from the original instruction bytes
+to avoid Capstone alias collisions. The translated sites include the
+`VCMPNLESS` at image offset `0xbdb197`. The interpreter also handles signed
+and unsigned saturating packs independently in each 128-bit half.
 The loader scans eboot function ranges for RIP-relative `VINSERTF128` and
 confirms each candidate at a decoded instruction boundary. It registers
 the 16-byte reads together with the surrounding YMM operations. On CUSA03173,
@@ -358,7 +390,43 @@ passed the string comparisons in shader initialization and reached
 `VBROADCASTSS` at `0x600c1ef98` after 967,443,335 main-thread steps on
 CUSA03173, with compute cursor 168. A run with a three-billion limit reached
 the same unsupported instruction. Counts can vary with thread scheduling.
-The first presented game frame remains unverified.
+
+The ARM64 bridge now writes shader and marker packets and checks the guest
+buffers for Gnm graphics submissions. Each submission accepts up to 256
+buffer pairs. The command data stays in shared guest memory while the driver
+consumes it. The ARM64 loader sets `BB_SUBMIT_AHEAD=0` to avoid installing
+heap counters at addresses specific to the x86 loader. The GPU and guest
+timer imports use the same ARM counter as `RDTSC`.
+
+On CUSA03173 a run recorded three graphics submissions, one
+`sceGnmSubmitDone` and one VideoOut flip before stopping at `VPACKSSDW`
+at guest RIP `0x600b75731`. The exact packing sequence now passes both
+the isolated CPU test and real startup. After opening the controller and
+reading menu resources, the game writes to GPU-tracked shared pages. The
+ARM64 loader routes `SIGBUS` and `SIGSEGV` through the renderer's existing
+page tracker while the GPU is connected. It retries the instruction when
+the renderer resolves the access and leaves unrelated faults to the prior
+handler. The GPU process still enforces the guest mapping protections.
+
+With `BB_PRESENT_THREAD=0 BB_HONEST_FLIPS=1`, a two-billion-step run
+recorded 620 handled page faults, 3,758 graphics submissions, 615 VideoOut
+flips and 586 pad reads. The sampled frames were solid gray. A flip count
+cannot establish that the title menu is visible. To inspect the final color
+buffer during a longer diagnostic run, create an empty trigger file in a
+private directory and export the paths before running the loader.
+
+```sh
+export BB_DUMP_DIR="$(mktemp -d "$build_dir/frames.XXXXXX")"
+export BB_FINAL_DUMP_TRIGGER="$BB_DUMP_DIR/trigger"
+touch "$BB_FINAL_DUMP_TRIGGER"
+BB_PRESENT_THREAD=0 BB_HONEST_FLIPS=1 BB_AOT_BOOT_SECONDS=300 BB_AOT_BOOT_INSTRUCTIONS=6000000000 \
+  BB_GPU_PROCESS="$build_dir/gpu/bb-gpu" BB_GPU_DEPS="${BB_DEPS_ARM64:-$PWD/deps-arm64}" BB_AUDIO=none \
+  "$build_dir/bb-probe-aot" "$build_dir/boot-linked.bin" --startup --gpu \
+  --content-profile "$build_dir/content.bin" --app0 "$PWD/asset/CUSA03173" --user "$build_dir/user"
+```
+
+Each trigger captures one frame. Recreate the same trigger file to sample
+again. The raw filename records the dimensions and channel order.
 
 The [register-only SIMD/FP increment](CPU_BACKEND_SIMD.md) now passes 53,040,000
 snapshots per AOT backend with zero differences, plus known-answer and rejection

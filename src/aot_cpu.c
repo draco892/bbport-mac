@@ -93,6 +93,43 @@ static uint64_t address_of(const BbAotCpu *cpu, const cs_x86 *x, x86_op_mem m, u
     return addr;
 }
 
+/* Batch forward REP STOS up to the caller's next scheduling or budget
+ * boundary. A failed span goes back to single stepping so the first bad
+ * element faults only after the valid prefix has executed. */
+uint64_t bb_aot_batch_stos(BbAotCpu *cpu, const unsigned char *code, size_t available,
+                           BbAotSpan span, void *ctx, uint64_t max_steps) {
+    if (available < 2 || code[0] != 0xf3 || (cpu->state.rflags & 0x400)) return 0;
+    unsigned width, length = 2;
+    if (code[1] == 0xaa) width = 1;
+    else if (code[1] == 0xab) width = 4;
+    else if (available >= 3 && code[2] == 0xab && (code[1] == 0x66 || code[1] == 0x48)) {
+        width = code[1] == 0x66 ? 2 : 8;
+        length = 3;
+    } else return 0;
+
+    uint64_t *g = cpu->state.gpr;
+    const uint64_t count = g[1] < max_steps ? g[1] : max_steps;
+    if (!count || count > (UINT64_MAX - g[7]) / width) return 0;
+    const uint64_t bytes = count * width;
+    /* A store covering this instruction could change the next iteration. */
+    if (cpu->state.rip - g[7] < bytes || g[7] - cpu->state.rip < length) return 0;
+    unsigned char *dst = span(ctx, g[7], bytes, CS_AC_WRITE);
+    if (!dst || (uintptr_t)code - (uintptr_t)dst < bytes ||
+        (uintptr_t)dst - (uintptr_t)code < length) return 0;
+
+    const uint64_t value = g[0];
+    if (width == 1 || value == UINT64_C(0x0101010101010101) * (uint8_t)value) {
+        memset(dst, (uint8_t)value, bytes);
+    } else {
+        for (uint64_t offset = 0; offset < bytes; offset += width)
+            memcpy(dst + offset, &value, width);
+    }
+    g[7] += bytes;
+    g[1] -= count;
+    if (!g[1]) cpu->state.rip += length;
+    return count;
+}
+
 /* One element per step lets REP obey the same deadline and instruction
  * budget as a guest loop. Validate both spans before committing anything. */
 static BbStep string_step(BbAotCpu *cpu, const cs_x86 *x, uint64_t next, BbAotSpan span, void *ctx) {
@@ -151,6 +188,42 @@ static int scalar_register(x86_reg reg) {
     return (unsigned)reg < X86_REG_ENDING && registers[reg].width;
 }
 
+/* RDTSC, the kernel timer imports and the GPU use the same ARM counter. */
+uint64_t bb_aot_read_tsc(void) {
+    uint64_t ticks;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+    return ticks;
+}
+
+uint64_t bb_aot_tsc_frequency(void) {
+    uint64_t frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    return frequency;
+}
+
+/* Capstone 5's iterator can add the comparison predicate to the instruction
+ * ID, colliding with unrelated instructions. Identify 0F C2 by its encoding
+ * and cache the actual operand form independently of the predicate. */
+static void normalize_comparison(Decoded *ins) {
+    cs_x86 *x = &ins->x;
+    const unsigned modrm = x->encoding.modrm_offset;
+    if (modrm < 2 || modrm >= ins->size - 1u || ins->bytes[modrm - 1] != 0xc2) return;
+    if (ins->vex) {
+        if (x->opcode[0] == 0xc4 && (x->opcode[1] & 31) != 1) return;
+        static const unsigned forms[] = {X86_INS_VCMPPS, X86_INS_VCMPPD, X86_INS_VCMPSS, X86_INS_VCMPSD};
+        ins->id = forms[x->opcode[x->opcode[0] == 0xc4 ? 2 : 1] & 3];
+    } else {
+        if (x->opcode[0] != 0x0f || x->opcode[1] != 0xc2) return;
+        ins->id = X86_INS_CMPPS;
+        for (unsigned i = 0; i < modrm - 2; ++i) {
+            if (ins->bytes[i] == 0x66) ins->id = X86_INS_CMPPD;
+            if (ins->bytes[i] == 0xf3) ins->id = X86_INS_CMPSS;
+            if (ins->bytes[i] == 0xf2) ins->id = X86_INS_CMPSD;
+        }
+    }
+    x->avx_cc = 1 + (ins->bytes[ins->size - 1] & (ins->vex ? 31 : 7));
+}
+
 BbStep bb_aot_step(BbDecoder *d, BbAotCpu *cpu, const unsigned char *code, size_t available,
                    BbAotSpan span, void *ctx) {
     const uint64_t pc = cpu->state.rip;
@@ -166,6 +239,7 @@ BbStep bb_aot_step(BbDecoder *d, BbAotCpu *cpu, const unsigned char *code, size_
         ins->x = d->insn->detail->x86;
         ins->vex = ins->x.opcode[0] == 0xc4 || ins->x.opcode[0] == 0xc5;
         memcpy(ins->bytes, code, ins->size);
+        normalize_comparison(ins);
     }
     const cs_x86 *x = &ins->x;
     const cs_x86_op *op = x->operands;
@@ -266,8 +340,7 @@ BbStep bb_aot_step(BbDecoder *d, BbAotCpu *cpu, const unsigned char *code, size_
         break;
     }
     case X86_INS_RDTSC: case X86_INS_RDTSCP: {
-        uint64_t ticks;
-        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+        const uint64_t ticks = bb_aot_read_tsc();
         g[0] = (uint32_t)ticks;
         g[2] = ticks >> 32;
         if (id == X86_INS_RDTSCP) g[1] = 0;

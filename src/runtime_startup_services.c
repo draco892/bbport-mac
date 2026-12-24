@@ -4,9 +4,66 @@
 #include <stdlib.h>
 #include <time.h>
 
+enum { USER_ID = 1 };
+
 ABI int32_t runtime_user_initialize(const void *params) {
     (void)params;
     puts("Runtime: UserService initialized (user 1 logged in)");
+    return 0;
+}
+
+ABI int32_t runtime_user_terminate(void) { return 0; }
+
+ABI int32_t runtime_user_initial(int32_t *id) {
+    if (!id) return BB_USER_INVALID_ARGUMENT;
+    *id = USER_ID;
+    return 0;
+}
+
+ABI int32_t runtime_user_list(int32_t *ids) {
+    if (!ids) return BB_USER_INVALID_ARGUMENT;
+    ids[0] = USER_ID;
+    ids[1] = ids[2] = ids[3] = -1;
+    return 0;
+}
+
+ABI int32_t runtime_user_name(int32_t id, char *name, uint64_t size) {
+    if (id != USER_ID || !name) return BB_USER_INVALID_ARGUMENT;
+    const char *value = getenv("BB_USER_NAME");
+    if (!value) value = "Hunter";
+    const size_t bytes = strlen(value) + 1;
+    if (bytes > size) return (int32_t)0x8096000a; /* BUFFER_TOO_SHORT */
+    memcpy(name, value, bytes);
+    return 0;
+}
+
+ABI int32_t runtime_user_event(int32_t *event) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static int login_event_pending = 1;
+    if (!event) return BB_USER_INVALID_ARGUMENT;
+    pthread_mutex_lock(&lock);
+    const int pending = login_event_pending;
+    login_event_pending = 0;
+    pthread_mutex_unlock(&lock);
+    if (!pending) return (int32_t)0x80960007; /* USER_NO_EVENT */
+    event[0] = 0; /* LOGIN */
+    event[1] = USER_ID;
+    return 0;
+}
+
+ABI int32_t runtime_system_status(unsigned char *status) {
+    if (!status) return BB_SYSTEM_PARAMETER_ERROR;
+    memset(status, 0, 12); /* No events or overlay, foreground, normal CPU mode. */
+    return 0;
+}
+
+ABI int32_t runtime_system_event(void *event) {
+    (void)event;
+    return (int32_t)0x80A10004; /* SYSTEM_NO_EVENT */
+}
+
+ABI int32_t runtime_hide_splash(void) {
+    puts("Runtime: SystemService: splash screen hidden");
     return 0;
 }
 

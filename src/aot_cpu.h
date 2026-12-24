@@ -15,6 +15,8 @@ typedef struct {
 } BbAotCpu;
 
 uint64_t bb_aot_get(const BbAotCpu *, x86_reg reg);
+uint64_t bb_aot_read_tsc(void);
+uint64_t bb_aot_tsc_frequency(void);
 void bb_aot_set(BbAotCpu *, x86_reg reg, uint64_t value);
 int bb_aot_vector(BbAotCpu *, unsigned id, const cs_x86 *, unsigned char *mem, int vex);
 
@@ -28,5 +30,9 @@ typedef struct BbDecoder BbDecoder;
 BbDecoder *bb_decoder_create(void);
 void bb_decoder_destroy(BbDecoder *);
 BbStep bb_aot_step(BbDecoder *, BbAotCpu *, const unsigned char *code, size_t available, BbAotSpan, void *ctx);
+/* For linked guest code. Returns the number of REP iterations executed, or
+ * zero with no changes when the caller should fall back to bb_aot_step. */
+uint64_t bb_aot_batch_stos(BbAotCpu *cpu, const unsigned char *code, size_t available,
+                           BbAotSpan span, void *ctx, uint64_t max_steps);
 const char *bb_step_error(BbStep result);
 #endif

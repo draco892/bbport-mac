@@ -5,6 +5,7 @@
 #include "runtime.h"
 #include "aot_entries.h"
 #include "aot_startup.h"
+#include "aot_cpu.h"
 #ifdef BB_AOT_GPU
 #include "sfo.h"
 #include <pthread.h>
@@ -253,7 +254,10 @@ static int loader_main(int argc, char **argv) {
             sfo_value(path,"ATTRIBUTE",NULL,0,&attributes);
             if (boot.procparam && bb_boot_mapped(boot.segments,boot.segment_count,boot.procparam,20))
                 memcpy(&sdk,boot.image+boot.procparam+16,sizeof sdk);
-            if (setenv("BB_NATIVE_GPU","1",1) || setenv("BB_GUEST_HOOKS","0",1)) fail("cannot configure GPU process");
+            /* Overlap tracking installs callbacks at the x86 loader's fixed
+             * libc address. The ARM64 loader has a separate guest address space. */
+            if (setenv("BB_NATIVE_GPU","1",1) || setenv("BB_GUEST_HOOKS","0",1) ||
+                setenv("BB_SUBMIT_AHEAD","0",1)) fail("cannot configure GPU process");
             const BbGpuConfig gpu={title,serial,user,sdk,attributes,1920,1080};
             return bb_aot_startup(&boot, &regions, &gpu);
         }
@@ -288,9 +292,7 @@ int main(int argc, char **argv) {
 
 /* The ARM64 frontend samples CNTVCT in the GPU handshake. */
 uint64_t runtime_tsc_frequency(void) {
-    uint64_t frequency;
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-    return frequency;
+    return bb_aot_tsc_frequency();
 }
 
 uintptr_t runtime_libc_base; /* Guest libc code is not callable by native pad hooks. */
