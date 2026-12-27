@@ -2,6 +2,7 @@
  * Capstone decodes it and bounded native handlers update the guest state. */
 #include "aot_cpu.h"
 #include "aot_alu.h"
+#include "arm64_counter.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
@@ -130,6 +131,76 @@ uint64_t bb_aot_batch_stos(BbAotCpu *cpu, const unsigned char *code, size_t avai
     return count;
 }
 
+/* The linked libc compares individual bytes until RDI is aligned. Only when
+ * RSI is then also aligned does it read entire words. Reproduce its actual
+ * reads and branch costs, committing registers only if the whole body fits. */
+uint64_t bb_aot_strcmp_body(BbAotCpu *cpu, BbAotSpan span, void *ctx, uint64_t max_steps) {
+    const uint64_t ones = UINT64_C(0x0101010101010101), high = UINT64_C(0x8080808080808080);
+    uint64_t *g = cpu->state.gpr;
+    uint64_t left = g[7], right = g[6], steps = 0;
+    int prefix = 1, wide = 0;
+    unsigned char a, b;
+    for (;;) {
+        if (prefix) steps += 2; /* TEST DIL, JE */
+        if (prefix && !(left & 7)) {
+            prefix = 0;
+            steps += 2; /* TEST SIL, JNE */
+            wide = !(right & 7);
+            if (wide) steps += 4; /* set R8/R9 and bias both pointers */
+            while (wide) {
+                steps += 6; /* two loads and pointer increments, CMP, JNE */
+                if (steps > max_steps) return 0;
+                uint64_t x, y;
+                const unsigned char *p = span(ctx, left, 8, CS_AC_READ);
+                if (!p) return 0;
+                memcpy(&x, p, 8);
+                p = span(ctx, right, 8, CS_AC_READ);
+                if (!p) return 0;
+                memcpy(&y, p, 8);
+                if (x != y) break;
+                steps += 5; /* SUB, NOT, AND, TEST, JE */
+                if ((x - ones) & ~x & high) {
+                    ++steps; /* NOP before the byte loop */
+                    break;
+                }
+                left += 8;
+                right += 8;
+            }
+        }
+        /* Once the word loop exits, both a mismatch and a potential NUL
+         * restart byte comparisons at the beginning of that word. */
+        steps += 6; /* two loads and pointer increments, TEST AL, JE */
+        if (steps > max_steps) return 0;
+        const unsigned char *p = span(ctx, left, 1, CS_AC_READ);
+        if (!p) return 0;
+        a = *p;
+        p = span(ctx, right, 1, CS_AC_READ);
+        if (!p) return 0;
+        b = *p;
+        ++left;
+        ++right;
+        if (!a) break;
+        steps += 2; /* CMP DL,AL and JE */
+        if (a != b) {
+            if (prefix) ++steps; /* JMP from the alignment loop */
+            break;
+        }
+    }
+    steps += 3; /* MOVZX RAX,AL; MOVZX RDX,DL; SUB RAX,RDX */
+    if (steps > max_steps) return 0;
+    if (wide) {
+        g[8] = ones;
+        g[9] = high;
+    }
+    g[7] = left;
+    g[6] = right;
+    g[0] = (uint64_t)a - b;
+    g[2] = b;
+    bb_aot_compare(cpu, 64, a, b);
+    cpu->state.rip += 0x7d;
+    return steps;
+}
+
 /* One element per step lets REP obey the same deadline and instruction
  * budget as a guest loop. Validate both spans before committing anything. */
 static BbStep string_step(BbAotCpu *cpu, const cs_x86 *x, uint64_t next, BbAotSpan span, void *ctx) {
@@ -188,18 +259,8 @@ static int scalar_register(x86_reg reg) {
     return (unsigned)reg < X86_REG_ENDING && registers[reg].width;
 }
 
-/* RDTSC, the kernel timer imports and the GPU use the same ARM counter. */
-uint64_t bb_aot_read_tsc(void) {
-    uint64_t ticks;
-    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks));
-    return ticks;
-}
-
-uint64_t bb_aot_tsc_frequency(void) {
-    uint64_t frequency;
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-    return frequency;
-}
+uint64_t bb_aot_read_tsc(void) { return bb_arm64_counter(); }
+uint64_t bb_aot_tsc_frequency(void) { return bb_arm64_counter_frequency(); }
 
 /* Capstone 5's iterator can add the comparison predicate to the instruction
  * ID, colliding with unrelated instructions. Identify 0F C2 by its encoding

@@ -3,11 +3,12 @@
  * and the host time zone supplies local time. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "rtc_abi.h"
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 
-#define ERR_INVALID_POINTER ((int32_t)0x80B50002)
+#define ERR_INVALID_VALUE ((int32_t)0x80B50003)
 #define ERR_INVALID_YEAR ((int32_t)0x80B50008)
 #define ERR_INVALID_MONTH ((int32_t)0x80B50009)
 #define ERR_INVALID_DAY ((int32_t)0x80B5000A)
@@ -17,9 +18,9 @@
 #define ERR_INVALID_MICROSECOND ((int32_t)0x80B5000E)
 #define UNIX_EPOCH_TICKS UINT64_C(0xdcbffeff2bc000)
 #define TICKS_PER_DAY UINT64_C(86400000000)
+#define TICK_LIMIT (UINT64_C(3652059)*TICKS_PER_DAY) /* 10000-01-01 */
 
-typedef struct { uint16_t year, month, day, hour, minute, second; uint32_t microsecond; } DateTime;
-_Static_assert(sizeof(DateTime)==16,"OrbisRtcDateTime layout");
+typedef BbRtcDateTime DateTime;
 
 static int leap(int y) { return (y%4==0 && y%100!=0) || y%400==0; }
 static int days_in_month(int y, int m) {
@@ -66,33 +67,39 @@ static uint64_t now_utc(void) {
     struct timespec ts; clock_gettime(CLOCK_REALTIME,&ts);
     return UNIX_EPOCH_TICKS+(uint64_t)ts.tv_sec*1000000u+(uint64_t)ts.tv_nsec/1000u;
 }
-/* Offset of local time from UTC at the given UTC tick, in microseconds. */
-static int64_t local_offset(uint64_t utc) {
-    time_t seconds=(time_t)((int64_t)(utc-UNIX_EPOCH_TICKS)/1000000);
+/* Bound the guest tick before signed arithmetic, then check the shifted date too. */
+static int32_t shift_zone(uint64_t tick, int direction, uint64_t *out) {
+    if (tick>=TICK_LIMIT) return ERR_INVALID_VALUE;
+    time_t seconds=(time_t)(tick/1000000)-(time_t)(UNIX_EPOCH_TICKS/1000000);
     struct tm local;
-    localtime_r(&seconds,&local);
-    return (int64_t)RUNTIME_TM_GMTOFF(local)*1000000;
+    if (!localtime_r(&seconds,&local)) return ERR_INVALID_VALUE;
+    int64_t shifted=(int64_t)tick+direction*(int64_t)RUNTIME_TM_GMTOFF(local)*1000000;
+    if ((uint64_t)shifted>=TICK_LIMIT) return ERR_INVALID_VALUE;
+    *out=(uint64_t)shifted;
+    return 0;
 }
 
 static ABI int32_t rtc_current_local(DateTime *t) {
-    if (!t) return ERR_INVALID_POINTER;
-    uint64_t utc=now_utc();
-    from_tick((uint64_t)((int64_t)utc+local_offset(utc)),t);
+    if (!t) return BB_RTC_INVALID_POINTER;
+    uint64_t local;
+    int32_t e=shift_zone(now_utc(),1,&local);
+    if (e) return e;
+    from_tick(local,t);
     return 0;
 }
 static ABI int32_t rtc_current_clock(DateTime *t, int32_t minutes) {
-    if (!t) return ERR_INVALID_POINTER;
+    if (!t) return BB_RTC_INVALID_POINTER;
     from_tick((uint64_t)((int64_t)now_utc()+(int64_t)minutes*60000000),t);
     return 0;
 }
-static ABI int32_t rtc_current_tick(uint64_t *tick) { if (!tick) return ERR_INVALID_POINTER; *tick=now_utc(); return 0; }
+static ABI int32_t rtc_current_tick(uint64_t *tick) { if (!tick) return BB_RTC_INVALID_POINTER; *tick=now_utc(); return 0; }
 static ABI int32_t rtc_utc_to_local(const uint64_t *utc, uint64_t *local) {
-    if (!utc || !local) return ERR_INVALID_POINTER;
-    *local=(uint64_t)((int64_t)*utc+local_offset(*utc)); return 0;
+    if (!utc || !local) return BB_RTC_INVALID_POINTER;
+    return shift_zone(*utc,1,local);
 }
 static ABI int32_t rtc_local_to_utc(const uint64_t *local, uint64_t *utc) {
-    if (!local || !utc) return ERR_INVALID_POINTER;
-    *utc=(uint64_t)((int64_t)*local-local_offset(*local)); return 0;
+    if (!local || !utc) return BB_RTC_INVALID_POINTER;
+    return shift_zone(*local,-1,utc);
 }
 static ABI int32_t rtc_day_of_week(int32_t year, int32_t month, int32_t day) {
     if (year<1 || year>9999) return ERR_INVALID_YEAR;
@@ -101,23 +108,24 @@ static ABI int32_t rtc_day_of_week(int32_t year, int32_t month, int32_t day) {
     return (int32_t)((days_from_civil(year,month,day)+1)%7); /* 0001-01-01 was a Monday */
 }
 static ABI int32_t rtc_get_tick(const DateTime *t, uint64_t *tick) {
-    if (!t || !tick) return ERR_INVALID_POINTER;
+    if (!t || !tick) return BB_RTC_INVALID_POINTER;
     int32_t e=validate(t);
     if (e) return e;
     *tick=to_tick(t); return 0;
 }
 static ABI int32_t rtc_set_tick(DateTime *t, const uint64_t *tick) {
-    if (!t || !tick) return ERR_INVALID_POINTER;
+    if (!t || !tick) return BB_RTC_INVALID_POINTER;
+    if (*tick>=TICK_LIMIT) return ERR_INVALID_VALUE;
     from_tick(*tick,t); return 0;
 }
 static ABI uint32_t rtc_tick_resolution(void) { return 1000000; }
 static ABI int32_t rtc_set_time_t(DateTime *t, int64_t seconds) {
-    if (!t) return ERR_INVALID_POINTER;
-    if (seconds<0) return (int32_t)0x80B50003; /* INVALID_VALUE */
+    if (!t) return BB_RTC_INVALID_POINTER;
+    if (seconds<0 || (uint64_t)seconds>=(TICK_LIMIT-UNIX_EPOCH_TICKS)/1000000) return ERR_INVALID_VALUE;
     from_tick(UNIX_EPOCH_TICKS+(uint64_t)seconds*1000000u,t); return 0;
 }
 static ABI int32_t rtc_get_time_t(const DateTime *t, int64_t *seconds) {
-    if (!t || !seconds) return ERR_INVALID_POINTER;
+    if (!t || !seconds) return BB_RTC_INVALID_POINTER;
     int32_t e=validate(t);
     if (e) return e;
     uint64_t tick=to_tick(t);
@@ -125,18 +133,21 @@ static ABI int32_t rtc_get_time_t(const DateTime *t, int64_t *seconds) {
 }
 /* "Wed, 25 Sep 2026 12:00:00 +0300" for the given UTC tick (NULL = now) in local time. */
 static ABI int32_t rtc_rfc2822_local(char *out, const uint64_t *utc_tick) {
-    if (!out) return ERR_INVALID_POINTER;
+    if (!out) return BB_RTC_INVALID_POINTER;
     uint64_t utc=utc_tick ? *utc_tick : now_utc();
-    int64_t offset=local_offset(utc);
-    DateTime t; from_tick((uint64_t)((int64_t)utc+offset),&t);
+    uint64_t local;
+    int32_t e=shift_zone(utc,1,&local);
+    if (e) return e;
+    DateTime t; from_tick(local,&t);
     static const char *days[]={"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
     static const char *months[]={"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
-    int64_t minutes=offset/60000000;
-    char text[64];
-    snprintf(text,sizeof(text),"%s, %02u %s %04u %02u:%02u:%02u %c%02d%02d",days[rtc_day_of_week(t.year,t.month,t.day)],t.day,
+    int64_t minutes=((int64_t)local-(int64_t)utc)/60000000;
+    char text[BB_RTC_RFC2822_SIZE];
+    int n=snprintf(text,sizeof(text),"%s, %02u %s %04u %02u:%02u:%02u %c%02d%02d",days[rtc_day_of_week(t.year,t.month,t.day)],t.day,
              months[t.month-1],t.year,t.hour,t.minute,t.second,minutes<0 ? '-' : '+',
              (int)((minutes<0 ? -minutes : minutes)/60),(int)((minutes<0 ? -minutes : minutes)%60));
-    memcpy(out,text,strlen(text)+1); /* 31 characters + NUL, the SDK's buffer size */
+    if (n!=BB_RTC_RFC2822_SIZE-1) return ERR_INVALID_VALUE;
+    memcpy(out,text,sizeof(text));
     return 0;
 }
 

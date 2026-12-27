@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "platform/kernel/guest_abi.h"
 
 namespace Core::Loader {
 class SymbolsResolver;
@@ -59,7 +60,7 @@ struct Event {
     u64 data = 0;
     void* udata = nullptr;
 };
-static_assert(sizeof(Event) == 32);
+static_assert(sizeof(Event) == BB_KERNEL_EVENT_BYTES);
 
 class EventQueue {
 public:

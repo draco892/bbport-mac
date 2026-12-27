@@ -252,6 +252,16 @@ BB_GPU_PROCESS="$build_dir/gpu/bb-gpu" BB_GPU_DEPS="${BB_DEPS_ARM64:-$PWD/deps-a
 
 For the native CPU tests without game data, run
 `out/cpu-real-tools/bin/python -m unittest discover -s tests -p 'test_cpu_aot*.py' -v`.
+To include the runtime, semaphore and AppContent tests on Apple Silicon,
+build their native executables first. Use the same GPU directory as above.
+
+```sh
+BB_GPU_PROCESS="$build_dir/gpu/bb-gpu" bash tools/macos/build_runtime_tests.sh
+out/cpu-real-tools/bin/python -m unittest discover -s tests -v
+```
+
+The test fixtures reserve guest memory before mapping the backing store,
+check traps on adjacent host pages and handle both SIGBUS and SIGSEGV.
 The separate `audit_real_cpu.py` differential compares all selected leaves
 against the x86 reference under Rosetta and runs LLVM for the translatable subset.
 
@@ -276,11 +286,24 @@ store still faults at the correct guest address.
 Module initializers and preflight probes retain
 their separate limits of 3,000,000 instructions and five seconds per call.
 
+The loader can also execute the comparison loop of the linked libc
+`strcmp` as a native block. The builder checks the executable range and
+SHA-256 of the 125 bytes at libc offset `0x30164`. At execution time the
+bytes must still match. The block keeps the original prologue and epilogue
+in the interpreter and charges the guest instructions along the actual
+comparison path. An inaccessible read or an insufficient step budget
+leaves the CPU unchanged for single stepping. A preflight check compares
+1,216 cases against the linked instructions across all pairs of pointer
+alignments, including differences after the string terminator.
+
 The runner writes renderer and loader diagnostics to `startup.log`. Main
 thread progress samples include the instruction count, RIP, AVX handoffs
 and guest return addresses. Compare the call stacks across samples to check
 whether repeated calls to the same libc routine are making progress.
 The final main-thread instruction count excludes worker instructions.
+The accelerated `strcmp` counters include all guest threads. The default
+two-billion-step limit stops before the later clock and network calls on
+CUSA03173. For longer runs use the limits in the frame capture example below.
 
 On a manual rerun,
 pass `--gpu` to the compiled loader and set `BB_GPU_PROCESS` to the absolute
@@ -299,7 +322,21 @@ read-write locks, semaphores and AppContent, sets up thread attributes, and
 starts the guest worker `Core.Logging.BackgroundStrategy`. It initializes
 UserService and CommonDialog, reads the system language and initializes the
 offline Net, SSL and HTTP services. The loader also bridges libc's guest
-signal masks and clocks. The observed startup starts the FD4 and EzWorkPool
+signal masks and clocks. All ten libSceRtc imports in the linked image
+use the shared calendar service. Guest dates, microsecond ticks and
+RFC 2822 strings pass through checked buffers. The network tick uses the
+host clock in offline mode. The RTC probe exercises all ten imports,
+including the Unix epoch, in-place conversions and truncated buffers.
+
+The offline NetCtl provider reports a disconnected link, failed STUN,
+NAT type 3 and no mapped address. It preserves the caller's size field.
+The local user remains signed out of PSN. The ARM64 loader returns a
+NetCtl callback ID and reports registration status for the NP state
+callback. It never invokes guest network callbacks or opens a connection.
+The offline HTTP provider accepts HTTPS template options and connection
+timeouts without changing any host TLS settings.
+
+The observed startup starts the FD4 and EzWorkPool
 workers, initializes AJM in `MOMainThread`, and starts the FMOD mixer,
 output, and streaming workers.
 The loader supports opening ports, setting volume and submitting samples.
@@ -398,6 +435,14 @@ consumes it. The ARM64 loader sets `BB_SUBMIT_AHEAD=0` to avoid installing
 heap counters at addresses specific to the x86 loader. The GPU and guest
 timer imports use the same ARM counter as `RDTSC`.
 
+The render thread can wait for VideoOut events using `sceKernelWaitEqueue`.
+The bridge checks the event array, count and optional timeout, releases
+the CPU lock during the host wait and revalidates the outputs before
+copying each 32-byte event. Short waits let shutdown interrupt a guest
+wait with no deadline. The GPU preflight probe triggers a real user event
+and checks that an invalid buffer cannot consume it. A second poll must
+time out with zero events. The final counter excludes this probe.
+
 On CUSA03173 a run recorded three graphics submissions, one
 `sceGnmSubmitDone` and one VideoOut flip before stopping at `VPACKSSDW`
 at guest RIP `0x600b75731`. The exact packing sequence now passes both
@@ -408,10 +453,15 @@ page tracker while the GPU is connected. It retries the instruction when
 the renderer resolves the access and leaves unrelated faults to the prior
 handler. The GPU process still enforces the guest mapping protections.
 
-With `BB_PRESENT_THREAD=0 BB_HONEST_FLIPS=1`, a two-billion-step run
-recorded 620 handled page faults, 3,758 graphics submissions, 615 VideoOut
-flips and 586 pad reads. The sampled frames were solid gray. A flip count
-cannot establish that the title menu is visible. To inspect the final color
+With `BB_PRESENT_THREAD=0 BB_HONEST_FLIPS=1` and a six-billion-step limit,
+CUSA03173 reached the NexusRevolution Event, Surveillance and Socket
+workers. The game read its local clock, queried NAT type 3 and configured
+its offline HTTPS template. The next unresolved import was
+`sceNetEpollCreate` at guest RIP `0x65008a000` after 2,519,471,586
+main-thread instructions. The run recorded 801 handled page faults,
+4,852 graphics submissions, 794 VideoOut flips and 765 pad reads.
+All four sampled frames were solid gray. A flip count cannot establish
+that the title menu is visible. To inspect the final color
 buffer during a longer diagnostic run, create an empty trigger file in a
 private directory and export the paths before running the loader.
 

@@ -91,6 +91,7 @@ void runtime_sema_stop_waits(void);
 uintptr_t runtime_time_resolve(const char *name);
 uint64_t runtime_process_time_us(void);
 uint64_t runtime_process_time_counter(void);
+uint64_t runtime_tsc_frequency(void);
 typedef struct { int64_t sec, nsec; } BbGuestTimespec;
 ABI int32_t runtime_kernel_clock_gettime(uint32_t id, BbGuestTimespec *ts);
 ABI int32_t runtime_posix_clock_gettime(uint32_t id, BbGuestTimespec *ts);
@@ -116,7 +117,16 @@ ABI int32_t runtime_np_set_content_restriction(const void *restriction);
 ABI int32_t runtime_offline_service_create(void);
 ABI int32_t runtime_offline_net_initialize(void);
 ABI int32_t runtime_offline_net_pool_create(const char *name, int size, int flags);
+#define BB_NETCTL_INVALID_ADDR ((int32_t)0x80412107)
+#define BB_NETCTL_NOT_CONNECTED ((int32_t)0x80412108)
+#define BB_NP_INVALID_ARGUMENT ((int32_t)0x80550003)
+#define BB_NP_SIGNED_OUT ((int32_t)0x80550006)
+ABI int32_t runtime_netctl_nat(uint32_t *info);
+ABI int32_t runtime_netctl_state(int32_t *state);
+ABI int32_t runtime_netctl_register(void *callback, void *arg, int32_t *id);
+ABI int32_t runtime_np_state(int32_t user, int32_t *state);
 ABI int32_t runtime_offline_http_set_nonblock(int32_t id, int32_t enabled);
+ABI int32_t runtime_offline_http_set_option(int32_t id, uint32_t value);
 #define BB_HTTP_INVALID_VALUE ((int32_t)0x80431077)
 ABI int32_t runtime_offline_http_create_epoll(int32_t ctx, void **handle);
 ABI int32_t runtime_offline_http_add_header(int32_t id, const char *name, const char *value, uint32_t mode);

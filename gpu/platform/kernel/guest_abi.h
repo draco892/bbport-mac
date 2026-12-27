@@ -1,0 +1,6 @@
+#ifndef BB_KERNEL_GUEST_ABI_H
+#define BB_KERNEL_GUEST_ABI_H
+
+#define BB_KERNEL_EVENT_BYTES 32
+
+#endif

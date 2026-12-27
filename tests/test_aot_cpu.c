@@ -264,6 +264,87 @@ static void check_stos_batches(void) {
     assert(trial.state.rip == 0x1000 && g[7] == BASE);
 }
 
+typedef struct {
+    unsigned char data[2][32];
+    unsigned limit[2], faults;
+} StringPair;
+
+static unsigned char *string_span(void *ctx, uint64_t address, uint64_t size, uint64_t access) {
+    StringPair *pair = ctx;
+    const uint64_t side = (address - BASE) / 32, offset = (address - BASE) % 32;
+    assert(access == 1 && (size == 1 || size == 8));
+    if (side >= 2 || offset + size > pair->limit[side]) {
+        ++pair->faults;
+        return NULL;
+    }
+    return pair->data[side] + offset;
+}
+
+static void check_strcmp_body(void) {
+    /* Independent step counts through the final subtraction. Equal wide
+     * words containing a NUL take a different path from unequal words
+     * whose first difference comes after the same NUL. */
+    static const struct {
+        unsigned left, right, prefix, a, b, after_nul, wide, steps;
+    } cases[] = {
+        {0, 0,  0,    0,    0, 0, 1, 29},
+        {0, 0,  0,    0,    0, 1, 1, 23},
+        {0, 0,  0, 0xff,    0, 0, 1, 25},
+        {0, 0, 16,    0,    0, 0, 1, 51},
+        {0, 0, 15, 0x7f, 0x80, 0, 1, 92},
+        {5, 5, 12,    0,    0, 0, 1, 78},
+        {3, 6,  3, 0x80, 0x7f, 0, 0, 44},
+        {3, 6,  3,    0, 0xff, 0, 0, 41},
+        {0, 1,  9, 0xff,    1, 0, 0, 87},
+        {3, 1, 11,    0,    0, 0, 0, 111},
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        const unsigned l = cases[i].left, r = cases[i].right, n = cases[i].prefix;
+        StringPair pair = {0};
+        memset(pair.data, 'z', sizeof pair.data);
+        pair.data[0][l+n] = cases[i].a;
+        pair.data[1][r+n] = cases[i].b;
+        if (cases[i].after_nul) pair.data[1][r+n+1] = 'a';
+        /* Permit exactly the last byte or the aligned word containing it. */
+        pair.limit[0] = cases[i].wide ? (l+n+8) & ~7u : l+n+1;
+        pair.limit[1] = cases[i].wide ? (r+n+8) & ~7u : r+n+1;
+        BbAotCpu start = {.state = {.rip = 0x2000, .rflags = 0xed7, .mxcsr = 0x1fbb}};
+        for (unsigned j = 0; j < 16; ++j) start.state.gpr[j] = UINT64_MAX - j;
+        start.state.gpr[7] = BASE + l;
+        start.state.gpr[6] = BASE + 32 + r;
+        BbAotCpu trial = start, expected = start;
+        assert(!bb_aot_strcmp_body(&trial, string_span, &pair, cases[i].steps - 1));
+        assert(!memcmp(&trial.state, &start.state, sizeof start.state));
+        assert(bb_aot_strcmp_body(&trial, string_span, &pair, cases[i].steps) == cases[i].steps);
+        assert(!pair.faults);
+
+        expected.state.gpr[7] += n + 1;
+        expected.state.gpr[6] += n + 1;
+        expected.state.gpr[0] = cases[i].a;
+        expected.state.gpr[2] = cases[i].b;
+        if (cases[i].wide) {
+            expected.state.gpr[8] = UINT64_C(0x0101010101010101);
+            expected.state.gpr[9] = UINT64_C(0x8080808080808080);
+        }
+        /* Use an independent scalar SUB RAX,RDX for the result and all flags. */
+        const unsigned char sub[] = {0x48, 0x2b, 0xc2};
+        expected.state.rip += 125 - sizeof sub;
+        assert(bb_aot_step(decoder, &expected, sub, sizeof sub, string_span, &pair) == BB_STEP_OK);
+        assert(!memcmp(&expected.state, &trial.state, sizeof trial.state));
+
+        /* Unreadable final byte or word, on either side, must leave every
+         * register intact so single stepping can report the precise fault. */
+        for (unsigned side = 0; side < 2; ++side) {
+            --pair.limit[side];
+            pair.faults = 0;
+            trial = start;
+            assert(!bb_aot_strcmp_body(&trial, string_span, &pair, 4096));
+            assert(pair.faults && !memcmp(&trial, &start, sizeof start));
+            ++pair.limit[side];
+        }
+    }
+}
+
 static void check_dispatch(void) {
     uint64_t *g = cpu.state.gpr;
     const uint64_t flags = cpu.state.rflags;
@@ -305,6 +386,7 @@ int main(void) {
     check_memory();
     check_strings();
     check_stos_batches();
+    check_strcmp_body();
     check_dispatch();
     bb_decoder_destroy(decoder);
     return 0;

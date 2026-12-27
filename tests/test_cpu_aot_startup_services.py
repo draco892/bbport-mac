@@ -1,4 +1,4 @@
-"""Verify offline UserService and SystemService without loading game data."""
+"""Verify offline user, system and network services without loading game data."""
 from pathlib import Path
 import platform
 import shutil
@@ -12,7 +12,7 @@ from paths import ROOT
 @unittest.skipUnless(platform.system() in ('Darwin', 'Linux') and shutil.which('clang'),
                      'requires clang on macOS or Linux')
 class StartupServicesTests(unittest.TestCase):
-    def test_user_and_system_services(self):
+    def test_user_system_and_network_services(self):
         with tempfile.TemporaryDirectory() as folder:
             binary = Path(folder) / 'test_startup_services'
             subprocess.run(['clang', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror',

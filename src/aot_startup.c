@@ -3,7 +3,9 @@
 #include "aot_entries.h"
 #include "aot_memory.h"
 #include "pad_abi.h"
+#include "rtc_abi.h"
 #include "gpu/platform/gnm/guest_abi.h"
+#include "gpu/platform/kernel/guest_abi.h"
 #include "gpu/platform/videoout/guest_abi.h"
 #include "runtime.h"
 #include <errno.h>
@@ -100,6 +102,7 @@ struct Startup {
     unsigned char scratch[4096];
     uint64_t heap_api, finalizers[MAX_FINALIZERS];
     size_t finalizer_count, handle_count, handle_capacity, aot_calls, avx_calls;
+    uint64_t strcmp_calls, strcmp_steps;
     HostHandle *handles;
     GuestImport *imports;
     Execution main, *active;
@@ -109,12 +112,12 @@ struct Startup {
     size_t running_workers, workers_started, workers_finished;
     uint64_t boot_deadline, boot_instructions;
     int stopping, worker_failed, worker_frontier, verifying_thread;
-    int verifying_once, booting_eboot;
+    int verifying_once, booting_eboot, announced_local_clock, announced_nat;
 #ifdef BB_AOT_GPU
     int gpu_active;
     int announced_compute_submit;
     int32_t video_handle;
-    uint64_t gfx_submissions, submitted_frames, requested_flips;
+    uint64_t gfx_submissions, submitted_frames, requested_flips, queue_events;
     struct {
         uint64_t ring, read_ptr;
         uint32_t dwords, signalled;
@@ -134,8 +137,13 @@ typedef enum {
     USER_NAME, USER_EVENT, USER_TERMINATE, SYSTEM_STATUS, SYSTEM_EVENT, HIDE_SPLASH, COMMON_DIALOG_INIT,
     PLAYGO_INIT, PLAYGO_OPEN, PLAYGO_CHUNK_IDS, PLAYGO_LOCUS, PLAYGO_SPEED,
     SYSTEM_PARAM, NP_RESTRICTION, NET_INIT, NET_POOL_CREATE, SSL_INIT, HTTP_INIT, HTTP_TEMPLATE, HTTP_NONBLOCK,
-    HTTP_EPOLL_CREATE, HTTP_ADD_HEADER, HTTP_WAIT, SIGPROCMASK, CLOCK_GETTIME, KERNEL_CLOCK_GETTIME,
+    NETCTL_NAT, NETCTL_STATE, NETCTL_INFO, NETCTL_REGISTER, NETCTL_UNREGISTER, NETCTL_CHECK,
+    NP_STATE, NP_ID, NP_REGISTER_STATE, NP_REGISTER_PRESENCE, NP_REGISTER_PLUS, NP_UNREGISTER,
+    NP_CHECK, NP_TITLE, NP_MATCHING_INIT, NP_SIGNALING_INIT, NP_WEB_API_INIT,
+    HTTP_EPOLL_CREATE, HTTP_ADD_HEADER, HTTP_OPTION, HTTP_WAIT, SIGPROCMASK, CLOCK_GETTIME, KERNEL_CLOCK_GETTIME,
     ERRNO_LOCATION, PROCESS_TIME, READ_TSC, TSC_FREQUENCY, KERNEL_USLEEP,
+    RTC_LOCAL_CLOCK, RTC_NETWORK_TICK, RTC_SET_TIME, RTC_GET_TICK, RTC_RESOLUTION,
+    RTC_TO_LOCAL, RTC_TO_UTC, RTC_FORMAT_LOCAL, RTC_SET_TICK, RTC_WEEKDAY,
     AJM_INIT, AJM_REGISTER, AUDIO_INIT, AUDIO_OPEN, AUDIO_VOLUME, AUDIO_OUTPUT, AUDIO_STATE,
     FILE_OPEN, FILE_CLOSE, FILE_STAT, FILE_FSTAT, FILE_READ, FILE_PREAD, FILE_LSEEK,
     FILE_MKDIR, FILE_GETDENTS, PTHREAD_ONCE,
@@ -148,7 +156,7 @@ typedef enum {
     GNM_MARKER, GNM_COLOR_MARKER, GNM_POP_MARKER,
     GNM_SUBMIT, GNM_SUBMIT_FLIP, GNM_SUBMIT_DONE, GNM_SUBMITS_ALLOWED, GNM_WAIT_FLIP,
     PAD_INIT, PAD_OPEN, PAD_CLOSE, PAD_RESET, PAD_FLAG, PAD_VIBRATION, PAD_INFO, PAD_STATE,
-    GPU_EQ_CREATE, GPU_EQ_DELETE, GPU_VIDEO_OPEN, GPU_VIDEO_RATE, GPU_VIDEO_ADD_FLIP,
+    GPU_EQ_CREATE, GPU_EQ_DELETE, GPU_EQ_WAIT, GPU_VIDEO_OPEN, GPU_VIDEO_RATE, GPU_VIDEO_ADD_FLIP,
     GPU_VIDEO_ATTR, GPU_VIDEO_REGISTER, GPU_VIDEO_FLIP_STATUS, GPU_VIDEO_SUBMIT_FLIP,
     STACK_CANARY, NEED_LIBC,
 } Import;
@@ -208,16 +216,32 @@ static Import import_kind(const char *name) {
         {"4AAcTU9R3XM#n#o", PLAYGO_SPEED},
         {"uoUpLGNkygk#Z#a", COMMON_DIALOG_INIT}, {"fZo48un7LK4#V#W", SYSTEM_PARAM},
         {"A2CQ3kgSopQ#R#S", NP_RESTRICTION},
+        {"JO4yuTuMoKI#J#K", NETCTL_NAT}, {"uBPlr0lbuiI#J#K", NETCTL_STATE},
+        {"obuxdTiwkF8#J#K", NETCTL_INFO}, {"UJ+Z7Q+4ck0#J#K", NETCTL_REGISTER},
+        {"Rqm2OnZMCz0#J#K", NETCTL_UNREGISTER}, {"iQw3iQPhvUQ#J#K", NETCTL_CHECK},
+        {"eQH7nWPcAgc#R#S", NP_STATE}, {"XDncXQIJUSk#R#S", NP_ID}, {"p-o74CnoNzY#R#S", NP_ID},
+        {"VfRSmPmj8Q8#R#S", NP_REGISTER_STATE}, {"uFJpaKNBAj4#R#S", NP_REGISTER_PRESENCE},
+        {"GImICnh+boA#R#S", NP_REGISTER_PLUS}, {"mjjTXh+NHWY#R#S", NP_UNREGISTER},
+        {"xViqJdDgKl0#R#S", NP_UNREGISTER}, {"3Zl8BePTh9Y#R#S", NP_CHECK},
+        {"Ec63y59l9tw#R#S", NP_TITLE}, {"10t3e5+JPnU#P#Q", NP_MATCHING_INIT},
+        {"3KOuC4RmZZU#T#U", NP_SIGNALING_INIT}, {"G3AnLNdRBjE#W#X", NP_WEB_API_INIT},
         {"Nlev7Lg8k3A#E#F", NET_INIT}, {"dgJBaeJnGpo#E#F", NET_POOL_CREATE},
         {"hdpVEUDFW3s#L#M", SSL_INIT}, {"A9cVMUtEp4Y#K#L", HTTP_INIT},
         {"0gYjPTR-6cY#K#L", HTTP_TEMPLATE}, {"s2-NPIvz+iA#K#L", HTTP_NONBLOCK},
         {"6381dWF+xsQ#K#L", HTTP_EPOLL_CREATE}, {"EY28T2bkN7k#K#L", HTTP_ADD_HEADER},
+        {"f42K37mm5RM#K#L", HTTP_OPTION}, {"mSQCxzWTwVI#K#L", HTTP_OPTION},
+        {"0S9tTH0uqTU#K#L", HTTP_OPTION},
         {"qISjDHrxONc#K#L", HTTP_WAIT},
         {"6xVpy0Fdq+I#p#J", SIGPROCMASK}, {"aPcyptbOiZs#p#J", SIGPROCMASK},
         {"lLMT9vJAck0#p#J", CLOCK_GETTIME}, {"4J2sUJmuHZQ#p#J", PROCESS_TIME},
         {"-2IRUCO--PM#p#J", READ_TSC}, {"1j3S3n-tTW4#p#J", TSC_FREQUENCY},
         {"QBi7HCK03hw#p#J", KERNEL_CLOCK_GETTIME}, {"9BcDykPmo1I#p#J", ERRNO_LOCATION},
         {"1jfXLRVzisc#p#J", KERNEL_USLEEP}, {"QcteRwbsnV0#I#J", KERNEL_USLEEP},
+        {"ZPD1YOKI+Kw#H#I", RTC_LOCAL_CLOCK}, {"zO9UL3qIINQ#H#I", RTC_NETWORK_TICK},
+        {"bDEVVP4bTjQ#H#I", RTC_SET_TIME}, {"8w-H19ip48I#H#I", RTC_GET_TICK},
+        {"jMNwqYr4R-k#H#I", RTC_RESOLUTION}, {"M1TvFst-jrM#H#I", RTC_TO_LOCAL},
+        {"8Yr143yEnRo#H#I", RTC_TO_UTC}, {"AxHBk3eat04#H#I", RTC_FORMAT_LOCAL},
+        {"ueega6v3GUw#H#I", RTC_SET_TICK}, {"CyIK-i4XdgQ#H#I", RTC_WEEKDAY},
         {"dl+4eHSzUu4#N#O", AJM_INIT}, {"Q3dyFuwGn64#N#O", AJM_REGISTER},
         {"JfEPXVxhFqA#G#H", AUDIO_INIT}, {"ekNvsT22rsY#G#H", AUDIO_OPEN}, {"b+uAV89IlxE#G#H", AUDIO_VOLUME},
         {"QOQtbeDqsT4#G#H", AUDIO_OUTPUT},
@@ -249,6 +273,7 @@ static Import import_kind(const char *name) {
         {"YndgXqQVV7c#A#B", PAD_STATE},
         {"Up36PTk687E#C#D", GPU_VIDEO_OPEN},
         {"D0OdFMjp46I#p#J", GPU_EQ_CREATE}, {"jpFjmgAC5AE#p#J", GPU_EQ_DELETE},
+        {"fzyMKs9kim0#p#J", GPU_EQ_WAIT},
         {"HXzjK9yI30k#C#D", GPU_VIDEO_ADD_FLIP},
         {"CBiu4mCE1DA#C#D", GPU_VIDEO_RATE},
         {"i6-sR91Wt-4#C#D", GPU_VIDEO_ATTR},
@@ -913,11 +938,46 @@ static uint64_t dispatch(Startup *s, Import op, const char *name, uint64_t a, ui
     if (op == NP_RESTRICTION) {
         /* x86-64 ABI: size, age, padding, count and a guest pointer. */
         const unsigned char *restriction = a ? span(s, a, 24, 1) : NULL;
-        if (a && !restriction) return UINT32_C(0x80550003);
+        if (a && !restriction) return (uint32_t)BB_NP_INVALID_ARGUMENT;
         const uint32_t status = (uint32_t)runtime_np_set_content_restriction(restriction);
         if (!status) puts("ARM64 startup: sceNpSetContentRestriction returned 0");
         return status;
     }
+    if (op == NETCTL_NAT) {
+        uint32_t info[4];
+        unsigned char *slot = span(s, a, sizeof info, 3);
+        if (!slot) return (uint32_t)BB_NETCTL_INVALID_ADDR;
+        memcpy(info, slot, sizeof info[0]);
+        if (info[0] < sizeof info) return (uint32_t)BB_NETCTL_INVALID_ADDR;
+        const uint32_t status = (uint32_t)runtime_netctl_nat(info);
+        if (!status) {
+            memcpy(slot + 4, info + 1, sizeof info - 4);
+            if (s->booting_eboot && !s->announced_nat) {
+                printf("ARM64 startup: sceNetCtlGetNatInfo returned offline NAT type %u\n", info[2]);
+                s->announced_nat = 1;
+            }
+        }
+        return status;
+    }
+    if (op == NETCTL_STATE || op == NETCTL_REGISTER || op == NP_STATE) {
+        int32_t value;
+        const uint64_t address = op == NETCTL_STATE ? a : op == NETCTL_REGISTER ? c : b;
+        unsigned char *out = span(s, address, sizeof value, 2);
+        if (!out) return (uint32_t)(op == NP_STATE ? BB_NP_INVALID_ARGUMENT : BB_NETCTL_INVALID_ADDR);
+        const int32_t status = op == NETCTL_STATE ? runtime_netctl_state(&value)
+            : op == NETCTL_REGISTER ? runtime_netctl_register(NULL, NULL, &value)
+            : runtime_np_state((int32_t)a, &value);
+        if (!status) memcpy(out, &value, sizeof value);
+        return (uint32_t)status;
+    }
+    if (op == NETCTL_INFO) return (uint32_t)BB_NETCTL_NOT_CONNECTED;
+    if (op == NP_ID) return (uint32_t)BB_NP_SIGNED_OUT;
+    /* Offline mode never retains or calls guest callbacks. The NP state
+     * registration returns status, while NetCtl writes a callback ID. */
+    if (op == NETCTL_CHECK || op == NETCTL_UNREGISTER || op == NP_CHECK ||
+        op == NP_REGISTER_STATE || op == NP_REGISTER_PRESENCE || op == NP_UNREGISTER ||
+        op == NP_TITLE || op == NP_MATCHING_INIT || op == NP_SIGNALING_INIT) return 0;
+    if (op == NP_WEB_API_INIT || op == NP_REGISTER_PLUS) return (uint32_t)runtime_offline_service_create();
     if (op == NET_INIT) return (uint32_t)runtime_offline_net_initialize();
     if (op == NET_POOL_CREATE) {
         char label[64];
@@ -928,6 +988,12 @@ static uint64_t dispatch(Startup *s, Import op, const char *name, uint64_t a, ui
         const int32_t id = runtime_offline_service_create();
         if (op == HTTP_INIT) printf("ARM64 startup: sceHttpInit returned %d\n", id);
         return (uint32_t)id;
+    }
+    if (op == HTTP_OPTION) {
+        const uint32_t status = (uint32_t)runtime_offline_http_set_option((int32_t)a, (uint32_t)b);
+        if (s->booting_eboot && !status)
+            printf("ARM64 startup: %s accepted by offline HTTP provider\n", runtime_import_name(name));
+        return status;
     }
     if (op == HTTP_NONBLOCK) {
         const uint32_t status = (uint32_t)runtime_offline_http_set_nonblock((int32_t)a, (int32_t)b);
@@ -1268,6 +1334,70 @@ static uint32_t try_guest_mutex(Startup *s, uint64_t address) {
     return result;
 }
 
+static uint32_t dispatch_rtc(Startup *s, Import op, const char *name, const uint64_t a[6]) {
+    const uintptr_t fn = runtime_rtc_resolve(name);
+    if (!fn) {
+        s->active->invalid_import = 1;
+        return 0;
+    }
+    if (op == RTC_RESOLUTION) return ((uint32_t (ABI *)(void))fn)();
+    if (op == RTC_WEEKDAY)
+        return (uint32_t)((int32_t (ABI *)(int32_t, int32_t, int32_t))fn)
+            ((int32_t)a[0], (int32_t)a[1], (int32_t)a[2]);
+
+    /* Guest inputs and outputs may be unaligned or overlap. Snapshot the input
+     * and only publish the native result after a successful conversion. */
+    const int convert = op == RTC_TO_LOCAL || op == RTC_TO_UTC;
+    uint64_t tick = 0;
+    if (convert || op == RTC_SET_TICK || (op == RTC_FORMAT_LOCAL && a[1])) {
+        const unsigned char *in = span(s, convert ? a[0] : a[1], sizeof tick, 1);
+        if (!in) return BB_RTC_INVALID_POINTER;
+        tick = load64(in);
+    }
+    int32_t status;
+    if (op == RTC_FORMAT_LOCAL) {
+        char text[BB_RTC_RFC2822_SIZE];
+        unsigned char *out = span(s, a[0], sizeof text, 2);
+        if (!out) return BB_RTC_INVALID_POINTER;
+        status = ((int32_t (ABI *)(char *, const uint64_t *))fn)(text, a[1] ? &tick : NULL);
+        if (!status) memcpy(out, text, sizeof text);
+        return (uint32_t)status;
+    }
+    BbRtcDateTime date;
+    if (convert || op == RTC_GET_TICK || op == RTC_NETWORK_TICK) {
+        uint64_t result;
+        unsigned char *out = span(s, op == RTC_NETWORK_TICK ? a[0] : a[1], sizeof result, 2);
+        if (!out) return BB_RTC_INVALID_POINTER;
+        if (convert) {
+            status = ((int32_t (ABI *)(const uint64_t *, uint64_t *))fn)(&tick, &result);
+        } else if (op == RTC_GET_TICK) {
+            const unsigned char *in = span(s, a[0], sizeof date, 1);
+            if (!in) return BB_RTC_INVALID_POINTER;
+            memcpy(&date, in, sizeof date);
+            status = ((int32_t (ABI *)(const BbRtcDateTime *, uint64_t *))fn)(&date, &result);
+        } else {
+            status = ((int32_t (ABI *)(uint64_t *))fn)(&result);
+        }
+        if (!status) store64(out, result);
+        return (uint32_t)status;
+    }
+    unsigned char *out = span(s, a[0], sizeof date, 2);
+    if (!out) return BB_RTC_INVALID_POINTER;
+    if (op == RTC_SET_TICK)
+        status = ((int32_t (ABI *)(BbRtcDateTime *, const uint64_t *))fn)(&date, &tick);
+    else if (op == RTC_SET_TIME)
+        status = ((int32_t (ABI *)(BbRtcDateTime *, int64_t))fn)(&date, (int64_t)a[1]);
+    else {
+        status = ((int32_t (ABI *)(BbRtcDateTime *))fn)(&date);
+        if (!status && s->booting_eboot && !s->announced_local_clock) {
+            puts("ARM64 startup: sceRtcGetCurrentClockLocalTime returned 0");
+            s->announced_local_clock = 1;
+        }
+    }
+    if (!status) memcpy(out, &date, sizeof date);
+    return (uint32_t)status;
+}
+
 static uint32_t dispatch_playgo(Startup *s, Import op, const uint64_t a[6]) {
     /* Offline installation needs no persistent guest pointers. Validate the
      * work buffer described by the x86-64 init record before reading app0. */
@@ -1417,7 +1547,7 @@ static void on_import(Startup *s, uint64_t address) {
     if (once_control) memcpy(&once_state, once_control, sizeof once_state);
     if ((op == PTHREAD_ONCE && once_state == 2) ||
         (op >= THREAD_CREATE && op <= THREAD_EXIT) || op == SEMA_WAIT || op == AUDIO_OUTPUT ||
-        op == KERNEL_USLEEP || op == HTTP_WAIT ||
+        op == KERNEL_USLEEP || op == HTTP_WAIT || op == GPU_EQ_WAIT ||
         op == COND_WAIT || op == COND_TIMED_WAIT || op == MUTEX_LOCK || op == RW_READ || op == RW_WRITE ||
         op == RW_TIMED_READ || op == RW_TIMED_WRITE) {
         s->active->pending_import = idx + 1;
@@ -1441,6 +1571,7 @@ static void on_import(Startup *s, uint64_t address) {
 #endif
         : op >= SEMA_CREATE && op <= SEMA_DELETE ? dispatch_sema(s, op, name, args)
         : op >= PLAYGO_INIT && op <= PLAYGO_SPEED ? dispatch_playgo(s, op, args)
+        : op >= RTC_LOCAL_CLOCK && op <= RTC_WEEKDAY ? dispatch_rtc(s, op, name, args)
         : op == HTTP_ADD_HEADER ? dispatch_http_header(s, args)
         : op == AUDIO_OPEN ? dispatch_audio_open(name, args)
         : op >= FILE_OPEN && op <= FILE_GETDENTS ? dispatch_file(s, op, name, args)
@@ -1857,6 +1988,65 @@ static uint32_t run_audio_output(Startup *s, int32_t handle, uint64_t address) {
     return (uint32_t)status;
 }
 
+#ifdef BB_AOT_GPU
+static uint32_t wait_equeue(Startup *s, const char *name, const uint64_t a[6], uint64_t deadline) {
+    int32_t (ABI *wait)(int64_t, void *, int32_t, int32_t *, uint32_t *) = (void *)bbgpu_resolve(name);
+    if (!wait) return ORBIS_EINVAL;
+    const int32_t max = (int32_t)a[2];
+    int32_t count = 0;
+    unsigned char *out = span(s, a[3], sizeof count, 2);
+    if (!out || !a[1]) return ORBIS_EFAULT;
+    if (max < 1) {
+        memcpy(out, &count, sizeof count);
+        return ORBIS_EINVAL;
+    }
+    const size_t size = (size_t)max * BB_KERNEL_EVENT_BYTES;
+    if (!span(s, a[1], size, 2)) return ORBIS_EFAULT;
+    if (a[4]) {
+        uint32_t micros;
+        const unsigned char *p = span(s, a[4], sizeof micros, 1);
+        if (!p) return ORBIS_EFAULT;
+        memcpy(&micros, p, sizeof micros);
+        const uint64_t until = runtime_wait_clock() + (uint64_t)micros * 1000;
+        if (until < deadline) deadline = until;
+    }
+
+    /* A null timeout waits for an event. Use short host waits so startup
+     * shutdown and worker failures can still interrupt a blocked renderer.
+     * Guest mappings may change while another worker owns the engine. */
+    _Alignas(8) unsigned char local[4 * BB_KERNEL_EVENT_BYTES];
+    unsigned char *events = size <= sizeof local ? local : malloc(size);
+    if (!events) return ORBIS_ENOMEM;
+    Execution *exec = s->active;
+    uint32_t result;
+    do {
+        const uint64_t now = runtime_wait_clock();
+        const uint64_t left = deadline > now ? (deadline - now + 999) / 1000 : 0;
+        uint32_t slice = left > 10000 ? 10000 : (uint32_t)left;
+        if (!pause_engine(s, exec)) {
+            result = ORBIS_EINVAL;
+            break;
+        }
+        result = (uint32_t)wait((int64_t)a[0], events, max, &count, &slice);
+        resume_engine(s, exec);
+    } while (result == ORBIS_ETIMEDOUT && !s->stopping && !s->worker_failed &&
+             runtime_wait_clock() < deadline);
+    if ((!result || result == ORBIS_ETIMEDOUT) && !s->stopping && !s->worker_failed) {
+        out = span(s, a[3], sizeof count, 2);
+        unsigned char *dst = span(s, a[1], size, 2);
+        if (!out || !dst) result = ORBIS_EFAULT;
+        else if (count < 0 || count > max) result = ORBIS_EINVAL;
+        else {
+            memcpy(dst, events, (size_t)count * BB_KERNEL_EVENT_BYTES);
+            memcpy(out, &count, sizeof count);
+            if (s->booting_eboot) s->queue_events += count;
+        }
+    }
+    if (events != local) free(events);
+    return result;
+}
+#endif
+
 static uint32_t run_pending_import(Startup *s, uint64_t deadline) {
     Execution *exec = s->active;
     const size_t index = exec->pending_import - 1;
@@ -1917,6 +2107,10 @@ static uint32_t run_pending_import(Startup *s, uint64_t deadline) {
         if (!schedule_workers(s)) exec->invalid_import = 1;
     } else if (op == SEMA_WAIT) {
         result = wait_semaphore(s, name, a, deadline);
+#ifdef BB_AOT_GPU
+    } else if (op == GPU_EQ_WAIT) {
+        result = wait_equeue(s, name, a, deadline);
+#endif
     } else if (op == AUDIO_OUTPUT) {
         result = run_audio_output(s, (int32_t)a[0], a[1]);
     } else if (op == HTTP_WAIT) {
@@ -2075,9 +2269,17 @@ static BbStep execute_guest_bounded(Startup *s, uint64_t pc, uint64_t end, uint6
         size_t available;
         const unsigned char *code = guest_code(s, pc, &available);
         if (!code) return BB_STEP_FETCH;
-        if (*code == 0xf3 && (pc - AOT_BASE < s->boot->size ||
-                              (!s->booting_eboot && inside(GUEST_FINALIZER, sizeof s->fixtures, pc, 1)))) {
-            /* Keep REP accounting identical to single stepping. Never cross
+        const int stores = *code == 0xf3 && (pc - AOT_BASE < s->boot->size ||
+            (!s->booting_eboot && inside(GUEST_FINALIZER, sizeof s->fixtures, pc, 1)));
+        int compare = 0;
+#ifdef AOT_LIBC_STRCMP
+        /* Recheck the linked bytes in case of relocation or a guest patch. */
+        compare = pc == AOT_BASE + AOT_LIBC_STRCMP && available >= sizeof aot_libc_strcmp &&
+                  !inside(pc, sizeof aot_libc_strcmp, end, 1) &&
+                  !memcmp(code, aot_libc_strcmp, sizeof aot_libc_strcmp);
+#endif
+        if (stores || compare) {
+            /* Keep block accounting identical to single stepping. Never cross
              * a clock check, worker scheduling point or instruction limit. */
             const uint64_t before = exec->instructions - 1;
             const uint64_t to_clock = 4096 - before % 4096;
@@ -2085,8 +2287,13 @@ static BbStep execute_guest_bounded(Startup *s, uint64_t pc, uint64_t end, uint6
             uint64_t limit = instruction_budget - before;
             if (limit > to_clock) limit = to_clock;
             if (limit > to_yield) limit = to_yield;
-            const uint64_t steps = bb_aot_batch_stos(cpu, code, available, memory_span, s, limit);
+            const uint64_t steps = compare ? bb_aot_strcmp_body(cpu, memory_span, s, limit)
+                                           : bb_aot_batch_stos(cpu, code, available, memory_span, s, limit);
             if (steps) {
+                if (compare) {
+                    ++s->strcmp_calls;
+                    s->strcmp_steps += steps;
+                }
                 exec->instructions += steps - 1;
                 continue;
             }
@@ -2366,6 +2573,47 @@ static uint64_t find_import(const Startup *s, const char *name) {
 }
 
 #ifdef BB_AOT_GPU
+static int verify_equeue(Startup *s) {
+    const uint64_t create = find_import(s, "D0OdFMjp46I#p#J");
+    const uint64_t destroy = find_import(s, "jpFjmgAC5AE#p#J");
+    const uint64_t wait = find_import(s, "fzyMKs9kim0#p#J");
+    int32_t (ABI *add)(int64_t, int) = (void *)bbgpu_resolve("WDszmSbWuDk#p#J");
+    int32_t (ABI *trigger)(int64_t, int, void *) = (void *)bbgpu_resolve("F6e0kwo4cnk#p#J");
+    const uint64_t base = BB_AOT_SCRATCH_BASE + 512, end = BB_AOT_SCRATCH_BASE + sizeof s->scratch;
+    const uint64_t events = base + 33, count = base + 17, timeout = base + 25;
+    unsigned char *data = s->scratch + 512;
+    memset(data, 0xa5, 72);
+    memcpy(data + 8, "queue", 6);
+    memset(data + 25, 0, 4);
+    if (!create || !destroy || !wait || !add || !trigger ||
+        call_guest(s, create, base, base + 8) || !reached_return(s) || s->active->cpu.state.gpr[0]) return 0;
+    const uint64_t eq = load64(data);
+    if (add((int64_t)eq, 42) || trigger((int64_t)eq, 42, (void *)(uintptr_t)base)) return 0;
+    /* Reject truncated spans before consuming the single edge. Poll again
+     * after delivery to verify a timeout clears only the result count. */
+    const uint64_t cases[][4] = {
+        {end - 31, count, timeout, ORBIS_EFAULT},
+        {events, end - 3, timeout, ORBIS_EFAULT},
+        {events, count, end - 3, ORBIS_EFAULT},
+        {events, count, 0, 0},
+        {events, count, timeout, ORBIS_ETIMEDOUT},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        const uint64_t *c = cases[i];
+        if (call_guest_args(s, wait, (uint64_t[6]){eq, c[0], 1, c[1], c[2]}) ||
+            !reached_return(s) || s->active->cpu.state.gpr[0] != c[3]) return 0;
+        if (c[3] == ORBIS_EFAULT) {
+            if (data[33] != 0xa5) return 0;
+        } else if (memcmp(data + 17, &(int32_t){c[3] == 0}, 4) ||
+                   load64(data + 33) != 42 || load64(data + 57) != base) return 0;
+        if (data[16] != 0xa5 || data[21] != 0xa5 || data[32] != 0xa5 || data[65] != 0xa5) return 0;
+    }
+    if (call_guest(s, destroy, eq, 0) || !reached_return(s) || s->active->cpu.state.gpr[0]) return 0;
+    memset(data, 0, 72);
+    puts("ARM64 GPU: verified event queue delivery, timeout and guest buffers");
+    return 1;
+}
+
 /* Exercise the guest import slots and the real driver without submitting
  * packets. A bad span must fail before touching the destination. */
 static int verify_gpu_commands(Startup *s) {
@@ -2417,6 +2665,48 @@ static int verify_gpu_commands(Startup *s) {
 }
 #endif
 
+static int verify_libc_strcmp(Startup *s) {
+#ifdef AOT_LIBC_STRCMP
+    /* Compare the real linked instructions against the block on both aligned
+     * and unaligned inputs, including differences after the terminator. */
+    const uint64_t start = AOT_BASE + AOT_LIBC_STRCMP;
+    const uint64_t end = start + sizeof aot_libc_strcmp;
+    size_t available;
+    const unsigned char *code = guest_code(s, start, &available);
+    if (!code || available < sizeof aot_libc_strcmp || memcmp(code, aot_libc_strcmp, sizeof aot_libc_strcmp))
+        return 1; /* A changed body uses single stepping. */
+    unsigned char *data = s->scratch + 1280;
+    const uint64_t base = BB_AOT_SCRATCH_BASE + 1280;
+    unsigned cases = 0;
+    for (unsigned left = 0; left < 8; ++left)
+    for (unsigned right = 0; right < 8; ++right)
+    for (unsigned mismatch = 0; mismatch <= 18; ++mismatch) {
+        memset(data, 'a', 64);
+        data[left + 17] = data[32 + right + 17] = 0;
+        data[32 + right + mismatch] = 0xff;
+        BbAotCpu ref = {.state = {.rip = start, .rflags = 0xad7}};
+        ref.state.gpr[7] = base + left;
+        ref.state.gpr[6] = base + 32 + right;
+        BbAotCpu fast = ref;
+        const uint64_t steps = bb_aot_strcmp_body(&fast, memory_span, s, 256);
+        if (!steps || steps > 256 || fast.state.rip != end) return 0;
+        for (uint64_t i = 0; i < steps; ++i) {
+            const uint64_t offset = ref.state.rip - start;
+            if (offset >= sizeof aot_libc_strcmp ||
+                bb_aot_step(s->decoder, &ref, code + offset, sizeof aot_libc_strcmp - offset,
+                            memory_span, s) != BB_STEP_OK) return 0;
+        }
+        if (memcmp(&fast.state, &ref.state, sizeof ref.state)) return 0;
+        ++cases;
+    }
+    memset(data, 0, 64);
+    printf("ARM64 libc: verified %u strcmp cases against the linked instructions\n", cases);
+#else
+    (void)s;
+#endif
+    return 1;
+}
+
 static int verify_instruction_budget(Startup *s) {
     /* movabs rax, yield; call rax; [host import]; movabs rax, avx; jmp rax;
        [translated AVX]. The budget must span both engine interruptions. */
@@ -2453,6 +2743,80 @@ static int verify_instruction_budget(Startup *s) {
         s->main.instructions != 2 || g[1] || g[7] != dest + 40 || load64(s->scratch + 864) != 42) return 0;
     memset(s->scratch + 832, 0, 40);
     puts("Instruction budget probe verified exact limits across import and AVX handoffs and REP stores");
+    return 1;
+}
+
+static int verify_offline_network(Startup *s) {
+    const uint64_t out = BB_AOT_SCRATCH_BASE + 1025;
+    const uint64_t end = BB_AOT_SCRATCH_BASE + sizeof s->scratch;
+    unsigned char *data = s->scratch + 1024;
+    const uint32_t bad = (uint32_t)BB_NETCTL_INVALID_ADDR;
+    const uint64_t nat = find_import(s, "JO4yuTuMoKI#J#K");
+    const uint64_t net = find_import(s, "uBPlr0lbuiI#J#K");
+    const uint64_t np = find_import(s, "eQH7nWPcAgc#R#S");
+    const uint64_t reg = find_import(s, "UJ+Z7Q+4ck0#J#K");
+    if (!nat || !net || !np || !reg) return 0;
+    const char *options[] = {"f42K37mm5RM#K#L", "mSQCxzWTwVI#K#L", "0S9tTH0uqTU#K#L"};
+    for (size_t i = 0; i < sizeof options / sizeof *options; ++i) {
+        const uint64_t pc = find_import(s, options[i]);
+        if (!pc || call_guest(s, pc, 1, 1000) || !reached_return(s) || s->active->cpu.state.gpr[0]) return 0;
+    }
+    memset(data, 0xa5, 18);
+    memcpy(data + 1, &(uint32_t){12}, 4);
+    if (call_guest(s, nat, end - 15, 0) || !reached_return(s) || s->active->cpu.state.gpr[0] != bad ||
+        call_guest(s, nat, out, 0) || !reached_return(s) || s->active->cpu.state.gpr[0] != bad ||
+        call_guest_args(s, reg, (uint64_t[6]){0, 0, end - 3}) || !reached_return(s) ||
+        s->active->cpu.state.gpr[0] != bad || data[5] != 0xa5) return 0;
+    memcpy(data + 1, &(uint32_t){16}, 4);
+    if (call_guest(s, nat, out, 0) || !reached_return(s) || s->active->cpu.state.gpr[0] ||
+        memcmp(data + 1, (uint32_t[]){16, 0, 3, 0}, 16) || data[0] != 0xa5 || data[17] != 0xa5 ||
+        call_guest(s, net, out, 0) || !reached_return(s) || s->active->cpu.state.gpr[0] ||
+        call_guest(s, np, 1, out + 4) || !reached_return(s) || s->active->cpu.state.gpr[0] ||
+        memcmp(data + 1, (uint32_t[]){0, 1, 3, 0}, 16)) return 0;
+    memset(data, 0, 18);
+    puts("Offline network probe verified NAT, connection and sign-in state");
+    return 1;
+}
+
+static int verify_rtc(Startup *s) {
+    /* Exercise the actual import slots with unaligned and aliased buffers. */
+    const uint64_t date = BB_AOT_SCRATCH_BASE + 1537, tick = date + 16, text = tick + 8;
+    const uint64_t end = BB_AOT_SCRATCH_BASE + sizeof s->scratch;
+    const uint32_t bad = (uint32_t)BB_RTC_INVALID_POINTER;
+    unsigned char *data = s->scratch + 1537;
+    const BbRtcDateTime epoch = {.year = 1970, .month = 1, .day = 1};
+    const struct { const char *nid; uint64_t args[6]; uint32_t result; } cases[] = {
+        {"jMNwqYr4R-k#H#I", {0}, 1000000},
+        {"CyIK-i4XdgQ#H#I", {1970, 1, 1}, 4},
+        {"ZPD1YOKI+Kw#H#I", {end - 15}, bad},
+        {"8w-H19ip48I#H#I", {end - 15, tick}, bad},
+        {"ueega6v3GUw#H#I", {date, end - 7}, bad},
+        {"AxHBk3eat04#H#I", {end - BB_RTC_RFC2822_SIZE + 1, 0}, bad},
+        {"ZPD1YOKI+Kw#H#I", {date}, 0},
+        {"8w-H19ip48I#H#I", {date, tick}, 0},
+        {"zO9UL3qIINQ#H#I", {tick}, 0},
+        {"M1TvFst-jrM#H#I", {tick, tick}, 0},
+        {"8Yr143yEnRo#H#I", {tick, tick}, 0},
+        {"AxHBk3eat04#H#I", {text, 0}, 0},
+        {"bDEVVP4bTjQ#H#I", {date, 0}, 0},
+        {"8w-H19ip48I#H#I", {date, tick}, 0},
+        {"AxHBk3eat04#H#I", {text, tick}, 0},
+        {"ueega6v3GUw#H#I", {date, tick}, 0},
+    };
+    memset(data, 0xa5, 24 + BB_RTC_RFC2822_SIZE + 1);
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        const uint64_t pc = find_import(s, cases[i].nid);
+        if (!pc || call_guest_args(s, pc, cases[i].args) || !reached_return(s) ||
+            s->active->cpu.state.gpr[0] != cases[i].result) {
+            fprintf(stderr, "RTC probe failed at %s (case %zu)\n", cases[i].nid, i);
+            return 0;
+        }
+    }
+    if (memcmp(data, &epoch, sizeof epoch) || load64(data + 16) != UINT64_C(62135596800000000) ||
+        data[27] != ',' || data[24 + BB_RTC_RFC2822_SIZE - 1] ||
+        data[24 + BB_RTC_RFC2822_SIZE] != 0xa5) return 0;
+    memset(data, 0, 24 + BB_RTC_RFC2822_SIZE + 1);
+    puts("RTC probe verified clock, calendar, ticks and guest buffers");
     return 1;
 }
 
@@ -2753,7 +3117,7 @@ int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions, const BbGpu
     }
 #ifdef BB_AOT_GPU
     if (gpu) bbgpu_register_kernel();
-    if (gpu && !verify_gpu_commands(&s)) {
+    if (gpu && (!verify_gpu_commands(&s) || !verify_equeue(&s))) {
         fputs("ARM64 GPU command probe failed\n", stderr);
         goto done;
     }
@@ -2761,7 +3125,7 @@ int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions, const BbGpu
     if (!verify_x87(&s) || !verify_finalizers(&s) || !bb_aot_memory_verify(gpu != NULL) ||
         !verify_sync(&s) || !verify_once(&s) || !verify_avx_handoff(&s) || !verify_instruction_budget(&s) ||
         !verify_posix_attributes(&s) || !verify_threads(&s) || !verify_system_param_output(&s) ||
-        !verify_file_status(&s)) {
+        !verify_file_status(&s) || !verify_offline_network(&s) || !verify_rtc(&s) || !verify_libc_strcmp(&s)) {
         fputs("ARM64 compatibility instruction, callback or memory probe failed\n", stderr);
         goto done;
     }
@@ -2792,9 +3156,13 @@ int bb_aot_startup(const BbBootImage *boot, BbGuestRegions *regions, const BbGpu
     }
     report_stop(&s, "eboot", err);
     printf("eboot main thread instructions: %" PRIu64 "\n", s.main.instructions);
+    if (s.strcmp_calls)
+        printf("ARM64 libc: %" PRIu64 " accelerated strcmp calls, %" PRIu64 " guest steps\n",
+               s.strcmp_calls, s.strcmp_steps);
 #ifdef BB_AOT_GPU
     if (s.video_handle > 0) {
         runtime_pad_report();
+        printf("ARM64 GPU: %" PRIu64 " kernel queue events delivered to eboot\n", s.queue_events);
         printf("ARM64 GPU: %" PRIu64 " page tracking faults handled\n", bb_aot_gpu_fault_count());
         _Alignas(8) unsigned char status[BB_VIDEOOUT_FLIP_STATUS_BYTES];
         int32_t (ABI *get_flip)(int32_t, void *) = (void *)bbgpu_resolve("SbU3dwp80lQ#C#D");

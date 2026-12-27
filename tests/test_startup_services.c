@@ -51,8 +51,24 @@ static void check_system(void) {
     assert(!runtime_hide_splash());
 }
 
+static void check_offline_network(void) {
+    uint32_t nat[] = {16, 42, 42, 42, 42};
+    assert(runtime_netctl_nat(NULL) == BB_NETCTL_INVALID_ADDR);
+    assert(!runtime_netctl_nat(nat));
+    assert(!memcmp(nat, (uint32_t[]){16, 0, 3, 0, 42}, sizeof nat));
+    int32_t state = -1, first = -1, second = -1;
+    assert(runtime_netctl_state(NULL) == BB_NETCTL_INVALID_ADDR);
+    assert(!runtime_netctl_state(&state) && state == 0);
+    assert(runtime_np_state(1, NULL) == BB_NP_INVALID_ARGUMENT);
+    assert(!runtime_np_state(1, &state) && state == 1);
+    assert(runtime_netctl_register(NULL, NULL, NULL) == BB_NETCTL_INVALID_ADDR);
+    assert(!runtime_netctl_register(NULL, NULL, &first) && first > 0);
+    assert(!runtime_netctl_register(NULL, NULL, &second) && second > 0 && second != first);
+}
+
 int main(void) {
     check_user();
     check_system();
+    check_offline_network();
     return 0;
 }

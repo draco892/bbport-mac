@@ -34,5 +34,8 @@ BbStep bb_aot_step(BbDecoder *, BbAotCpu *, const unsigned char *code, size_t av
  * zero with no changes when the caller should fall back to bb_aot_step. */
 uint64_t bb_aot_batch_stos(BbAotCpu *cpu, const unsigned char *code, size_t available,
                            BbAotSpan span, void *ctx, uint64_t max_steps);
+/* Caller verifies the linked strcmp body at RIP. Zero requests single stepping
+ * with the original CPU state. A successful call stops before the epilogue. */
+uint64_t bb_aot_strcmp_body(BbAotCpu *cpu, BbAotSpan span, void *ctx, uint64_t max_steps);
 const char *bb_step_error(BbStep result);
 #endif

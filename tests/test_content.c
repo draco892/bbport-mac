@@ -9,20 +9,29 @@
 /* The user folder add-ons are listed from (runtime_file.c in the game): a temporary one here. */
 static char user_dir[64]="/tmp/bbport-content-test-XXXXXX";
 const char *runtime_file_user_dir(void) { return user_dir; }
+static const char *expected_addon;
+static unsigned mount_count;
+int runtime_file_mount(const char *guest,const char *host) {
+    assert(expected_addon && !strcmp(host,expected_addon));
+    assert(!strcmp(guest,"/addcont0"));
+    ++mount_count;
+    return 0;
+}
 typedef int32_t (ABI *Module)(uint16_t);
 typedef int32_t (ABI *Init)(const void *,void *);
 typedef int32_t (ABI *Param)(uint32_t,int32_t *);
 typedef int32_t (ABI *List)(uint32_t,void *,uint32_t,uint32_t *);
+typedef int32_t (ABI *Mount)(uint32_t,const char *,char *);
 #define GET(t,n) ((t)runtime_content_resolve(n))
 int main(int argc,char **argv) {
-    assert(mkdtemp(user_dir));
     Module load=GET(Module,"g8cM39EUZ6o#M#N");
     Module loaded=GET(Module,"fMP5NHUOaMk#M#N");
     Module unload=GET(Module,"eR2bZFAAU0Q#M#N");
     Init init=GET(Init,"R9lA82OraNs#c#d");
     Param param=GET(Param,"99b82IKXpH4#c#d");
     List list=GET(List,"xnd8BJzAxmk#c#d");
-    assert(load && loaded && unload && init && param && list);
+    Mount mount_addon=GET(Mount,"VANhIWcqYak");
+    assert(load && loaded && unload && init && param && list && mount_addon);
     assert(runtime_content_resolve("g8cM39EUZ6o#I#J")); /* any library letters (runtime_nid_is) */
     if (argc>1 && !strcmp(argv[1],"--missing")) { load(0xb4); return 99; }
     const uint32_t profile[]={1,13,0x80000000,0,7};
@@ -34,6 +43,7 @@ int main(int argc,char **argv) {
         assert(unload(0xb5)==0 && (uint32_t)loaded(0xb5)==0x805a1001);
         puts("PASS: independent module references"); return 0;
     }
+    assert(mkdtemp(user_dir));
     assert((uint32_t)loaded(0)==0x805a1000);
     assert((uint32_t)loaded(0xb4)==0x805a1001);
     assert((uint32_t)unload(0xb4)==0x805a1001);
@@ -72,6 +82,12 @@ int main(int argc,char **argv) {
     assert(!strcmp((const char *)entries,"SPEXPANSIONDLC03"));
     uint32_t status; memcpy(&status,entries+20,4); assert(status==4);
     for (unsigned i=24;i<sizeof(entries);++i) assert(entries[i]==0xaa);
+    expected_addon=path;
+    char point[17];
+    memset(point,'!',sizeof(point));
+    assert(mount_addon(0,(const char *)entries,point)==0);
+    assert(mount_count==1 && !strcmp(point,"/addcont0") && point[16]=='!');
+    expected_addon=NULL;
     rmdir(path);
     snprintf(path,sizeof(path),"%s/addcont/CUSA00900",user_dir); rmdir(path);
     snprintf(path,sizeof(path),"%s/addcont",user_dir); rmdir(path);

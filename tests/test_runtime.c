@@ -13,6 +13,7 @@ void runtime_restart(void) { abort(); }
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
+#include <unistd.h>
 
 typedef int (ABI *Register)(GuestCallback);
 typedef int (ABI *RegisterCxa)(void (ABI *)(void *), void *, void *);
@@ -164,6 +165,13 @@ static void posix_mutexes(void) {
     assert(runtime_resolve("dQHWEsJtoE4#q#q",0)); /* any library letters (runtime_nid_is) */
 }
 static void wall_time(void) {
+    typedef uint64_t (ABI *Counter)(void);
+    Counter read_ticks=GET(Counter,"-2IRUCO--PM#p#J");
+    Counter frequency=GET(Counter,"1j3S3n-tTW4#p#J");
+    assert(read_ticks && frequency);
+    const uint64_t hz=frequency(), ticks=read_ticks();
+    assert(hz && hz==runtime_tsc_frequency());
+    assert(read_ticks()>=ticks);
     typedef int (ABI *GetTime)(int64_t *,int32_t *);
     GetTime get=GET(GetTime,"n88vx3C5nW8#I#J");
     struct { int64_t value[2]; uint64_t canary; } t={{0,0},0xabcdef};
@@ -178,6 +186,11 @@ static void wall_time(void) {
     assert(runtime_resolve("n88vx3C5nW8#q#q",0)); /* any library letters (runtime_nid_is) */
 }
 static void direct_memory(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    /* Reserve the guest range before the backing store as the ARM64 loader
+     * does. MAP_FIXED could otherwise replace part of the shared view. */
+    assert(runtime_memory_reserve_guest_arena(UINT64_C(16)<<30));
+#endif
     Allocate alloc=GET(Allocate,"rTXw65xmLIA#p#J");
     Map map=GET(Map,"L-Q3LEjIbgA#p#J");
     Unmap unmap=GET(Unmap,"cQke9UuBQOk#p#J");
@@ -210,28 +223,23 @@ void runtime_memory_trap(uintptr_t address, uint64_t size, unsigned reason, int 
 unsigned runtime_memory_trap_reasons(uintptr_t address);
 static sigjmp_buf trap_jump;
 static void trap_fault(int sig) { (void)sig; siglongjmp(trap_jump,1); }
-static int write_faults(volatile unsigned char *p) {
-    struct sigaction action={0}, old;
+static int access_faults(volatile unsigned char *p,int write_access) {
+    /* A protected access can raise SIGBUS on macOS and SIGSEGV on Linux. */
+    struct sigaction action={0}, old_segv, old_bus;
     action.sa_handler=trap_fault;
     sigemptyset(&action.sa_mask);
-    sigaction(SIGSEGV,&action,&old);
+    assert(sigaction(SIGSEGV,&action,&old_segv)==0);
+    assert(sigaction(SIGBUS,&action,&old_bus)==0);
     int faulted=0;
     if (sigsetjmp(trap_jump,1)) faulted=1;
-    else *p=0x5a;
-    sigaction(SIGSEGV,&old,NULL);
-    return faulted;
-}
-static int read_faults(volatile unsigned char *p) {
-    struct sigaction action={0}, old;
-    action.sa_handler=trap_fault;
-    sigemptyset(&action.sa_mask);
-    sigaction(SIGSEGV,&action,&old);
-    int faulted=0;
-    if (sigsetjmp(trap_jump,1)) faulted=1;
+    else if (write_access) *p=0x5a;
     else (void)*p;
-    sigaction(SIGSEGV,&old,NULL);
+    assert(sigaction(SIGBUS,&old_bus,NULL)==0);
+    assert(sigaction(SIGSEGV,&old_segv,NULL)==0);
     return faulted;
 }
+static int write_faults(volatile unsigned char *p) { return access_faults(p,1); }
+static int read_faults(volatile unsigned char *p) { return access_faults(p,0); }
 typedef int32_t (ABI *Protect)(const void *, uint64_t, int);
 static void write_traps(void) {
     Allocate alloc=GET(Allocate,"rTXw65xmLIA#p#J");
@@ -239,28 +247,31 @@ static void write_traps(void) {
     Unmap unmap=GET(Unmap,"cQke9UuBQOk#p#J");
     Release release=GET(Release,"MBuItvba6z8#p#J");
     Protect protect=GET(Protect,"vSMAm3cxYTY#p#J");
-    const uint64_t pool=536870912, length=16384;
+    /* mprotect works on host pages, which are 16 KiB on Apple Silicon. */
+    const long host_page=sysconf(_SC_PAGESIZE);
+    assert(host_page>0);
+    const uint64_t pool=536870912, length=host_page>8192 ? (uint64_t)host_page*2 : 16384;
     int64_t a=-1;
     void *x=NULL;
     assert(alloc(0,pool,length,0,0,&a)==0 && map(&x,length,3,0,a,0)==0);
     unsigned char *p=x;
     const uintptr_t page=(uintptr_t)p;
-    runtime_memory_trap(page,4096,1,1);
-    runtime_memory_trap(page,4096,2,1);
-    assert(runtime_memory_trap_reasons(page)==3 && runtime_memory_trap_reasons(page+4096)==0);
-    assert(write_faults(p) && !write_faults(p+4096));
-    runtime_memory_trap(page,4096,1,0); /* one owner lifts its trap: the other's holds */
+    runtime_memory_trap(page,host_page,1,1);
+    runtime_memory_trap(page,host_page,2,1);
+    assert(runtime_memory_trap_reasons(page)==3 && runtime_memory_trap_reasons(page+host_page)==0);
+    assert(write_faults(p) && !write_faults(p+host_page));
+    runtime_memory_trap(page,host_page,1,0); /* one owner lifts its trap: the other's holds */
     assert(runtime_memory_trap_reasons(page)==2 && write_faults(p));
     assert(protect(x,length,3)==0 && write_faults(p)); /* the game's mprotect keeps it */
-    runtime_memory_trap(page,4096,2,0);
+    runtime_memory_trap(page,host_page,2,0);
     assert(runtime_memory_trap_reasons(page)==0 && !write_faults(p) && p[0]==0x5a);
-    runtime_memory_trap(page,4096,2,1);
-    runtime_memory_trap(page,4096,16,1); /* from 16 up reads fault too */
-    assert(read_faults(p) && write_faults(p) && !read_faults(p+4096));
+    runtime_memory_trap(page,host_page,2,1);
+    runtime_memory_trap(page,host_page,16,1); /* from 16 up reads fault too */
+    assert(read_faults(p) && write_faults(p) && !read_faults(p+host_page));
     assert(protect(x,length,3)==0 && read_faults(p));
-    runtime_memory_trap(page,4096,16,0); /* back to the write trap left */
+    runtime_memory_trap(page,host_page,16,0); /* back to the write trap left */
     assert(!read_faults(p) && write_faults(p));
-    runtime_memory_trap(page,4096,2,0);
+    runtime_memory_trap(page,host_page,2,0);
     assert(!write_faults(p));
     runtime_memory_trap(page,length,2,1);
     assert(unmap(x,length)==0 && runtime_memory_trap_reasons(page)==0); /* gone with the mapping */
@@ -319,14 +330,37 @@ static void rw_lifecycle(void) {
     lock=(void *)(uintptr_t)0xdead;
     assert((uint32_t)rw_tryread(&lock)==0x80020016);
 }
+/* macOS lacks pthread_barrier_t. Each rendezvous pairs the test thread
+ * with one worker and is used only once per fixture. */
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    unsigned arrived;
+} TestBarrier;
+static void barrier_init(TestBarrier *b) {
+    assert(pthread_mutex_init(&b->lock,NULL)==0);
+    assert(pthread_cond_init(&b->changed,NULL)==0);
+    b->arrived=0;
+}
+static void barrier(TestBarrier *b) {
+    assert(pthread_mutex_lock(&b->lock)==0);
+    assert(b->arrived<2);
+    if (++b->arrived==2) {
+        assert(pthread_cond_signal(&b->changed)==0);
+    } else {
+        while (b->arrived<2) assert(pthread_cond_wait(&b->changed,&b->lock)==0);
+    }
+    assert(pthread_mutex_unlock(&b->lock)==0);
+}
+static void barrier_destroy(TestBarrier *b) {
+    assert(pthread_cond_destroy(&b->changed)==0);
+    assert(pthread_mutex_destroy(&b->lock)==0);
+}
 typedef struct {
     void *lock;
-    pthread_barrier_t ready, release, writer_ready;
+    TestBarrier ready, release, writer_ready;
     _Atomic int value;
 } RwFixture;
-static void barrier(pthread_barrier_t *b) {
-    int e=pthread_barrier_wait(b); assert(e==0 || e==PTHREAD_BARRIER_SERIAL_THREAD);
-}
 static void *reader_worker(void *context) {
     RwFixture *f=context;
     assert(rw_read(&f->lock)==0);
@@ -349,15 +383,15 @@ static void *holding_writer(void *context) {
     assert(rw_unlock(&f->lock)==0); return NULL;
 }
 static void fixture_init(RwFixture *f) {
-    assert(pthread_barrier_init(&f->ready,NULL,2)==0);
-    assert(pthread_barrier_init(&f->release,NULL,2)==0);
-    assert(pthread_barrier_init(&f->writer_ready,NULL,2)==0);
+    barrier_init(&f->ready);
+    barrier_init(&f->release);
+    barrier_init(&f->writer_ready);
 }
 static void fixture_destroy(RwFixture *f) {
     assert(rw_destroy(&f->lock)==0);
-    assert(pthread_barrier_destroy(&f->ready)==0);
-    assert(pthread_barrier_destroy(&f->release)==0);
-    assert(pthread_barrier_destroy(&f->writer_ready)==0);
+    barrier_destroy(&f->ready);
+    barrier_destroy(&f->release);
+    barrier_destroy(&f->writer_ready);
 }
 static void rw_concurrency(void) {
     rw_setup();

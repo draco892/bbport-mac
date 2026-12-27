@@ -78,6 +78,19 @@ class CpuAuditTests(unittest.TestCase):
 
 @unittest.skipUnless(find_spec('capstone'), 'requires Capstone')
 class AotLoaderTests(unittest.TestCase):
+    def test_strcmp_requires_verified_executable_body(self):
+        import run_aot_loader as loader
+
+        body = bytes(range(loader.LIBC_STRCMP_SIZE))
+        segment = dict(type=1, vaddr=loader.LIBC_STRCMP_BODY, offset=4, filesz=len(body), flags=5)
+        parsed = dict(elf=b'head' + body + b'tail', ph=[segment])
+        self.assertIsNone(loader.libc_strcmp_body(parsed))
+        with patch.object(loader, 'LIBC_STRCMP_SHA', loader.digest(body)):
+            self.assertEqual(loader.libc_strcmp_body(parsed), body)
+            self.assertIsNone(loader.libc_strcmp_body(dict(parsed, elf=b'head!' + body)))
+            self.assertIsNone(loader.libc_strcmp_body(dict(parsed, ph=[dict(segment, flags=4)])))
+            self.assertIsNone(loader.libc_strcmp_body(dict(parsed, ph=[dict(segment, filesz=len(body)-1)])))
+
     def test_graphics_probe_needs_submission_and_videoout_confirmation(self):
         from run_aot_loader import gpu_flip_observed
 

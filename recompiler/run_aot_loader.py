@@ -12,7 +12,7 @@ import tempfile
 import capstone
 import shutil
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
-from audit_real_cpu import IMAGES, function_ranges
+from audit_real_cpu import IMAGES, digest, function_ranges, mapped_offset
 
 from run_real_nonleaf import ROOT, MODULE_SHA, selection
 from run_simd import VENDOR, softfloat_inputs
@@ -54,6 +54,19 @@ RESOURCE_FP_SOURCES = ('avx_fp', 'avx_logic', 'avx_predicate')
 EBOOT_AVX_PREDICATE_SITE = 0xbdb197
 EBOOT_AVX_BROADCAST_SITE = 0xd8465d
 LIBC_AVX_HALVES_SITE = 0xe539
+LIBC_STRCMP_BODY = 0x30164
+LIBC_STRCMP_SIZE = 0x301e1 - LIBC_STRCMP_BODY
+LIBC_STRCMP_SHA = '697047799c43aa0e9f95e91bf2fee0603e7d55fcabe2e86c0e2d4cc88617af6d'
+
+
+def libc_strcmp_body(parsed):
+    """Only specialize the verified comparison loop, leaving its frame and RET to the CPU."""
+    try:
+        offset = mapped_offset(parsed['ph'], LIBC_STRCMP_BODY, LIBC_STRCMP_SIZE, executable=True)
+    except ValueError:
+        return None
+    body = parsed['elf'][offset:offset + LIBC_STRCMP_SIZE]
+    return body if len(body) == LIBC_STRCMP_SIZE and digest(body) == LIBC_STRCMP_SHA else None
 
 
 def ymm_constant_sites(cs, image, ranges):
@@ -184,7 +197,9 @@ def run(game, out, *, startup=False, gpu=False, build_only=False):
         if len(modules) != 2 or modules[1]['sha256'] != MODULE_SHA:
             raise ValueError('unexpected linked module layout')
         base = int(modules[1]['base'], 16)
-        libc_finish = int(modules[0]['base'], 16) + 0x5f0
+        libc_base = int(modules[0]['base'], 16)
+        libc_finish = libc_base + 0x5f0
+        strcmp = libc_strcmp_body(module(game / IMAGES[1]))
         libc_finish_code = bytes.fromhex('31c0c3')
         target = base + offsets['PLT_OFFSET']
         entry = base + offsets['FUNCTION_OFFSET']
@@ -214,6 +229,9 @@ def run(game, out, *, startup=False, gpu=False, build_only=False):
                          AOT_AVX_PROBE_SITES=len(AVX_PROBE_SITES), AOT_AVX_PROBE_HALVES=AVX_PROBE_HALVES,
                          AOT_AVX_PROBE_MIXER=AVX_PROBE_MIXER, AOT_AVX_PROBE_REDUCTION=AVX_PROBE_REDUCTION)
         header = [f'#define {key} UINT64_C({value})' for key, value in constants.items()]
+        if strcmp is not None:
+            header.append(f'#define AOT_LIBC_STRCMP UINT64_C({libc_base + LIBC_STRCMP_BODY})')
+            header.append('static const unsigned char aot_libc_strcmp[] = {' + ', '.join(map(str, strcmp)) + '};')
         header += ['#define AOT_COND_NAME "2Tb92quprl0#p#J"',
                    'extern void entry_fios_cond(BbCpuState *, BbGuestRegions *, BbGuestMemory *);',
                    'extern void entry_tls_self(BbCpuState *, BbGuestRegions *, BbGuestMemory *);',
@@ -275,7 +293,7 @@ def run(game, out, *, startup=False, gpu=False, build_only=False):
                         ROOT / 'avx_compare.c',
                         *fp_objects,
                         TOP / 'src/runtime_mutex.c', TOP / 'src/runtime_thread.c', TOP / 'src/runtime_rwlock.c',
-                        TOP / 'src/runtime_sema.c', TOP / 'src/runtime_time.c',
+                        TOP / 'src/runtime_sema.c', TOP / 'src/runtime_time.c', TOP / 'src/runtime_rtc.c',
                         TOP / 'src/runtime_content.c', TOP / 'src/runtime_file.c',
                         TOP / 'src/runtime_rewatch.c',
                         TOP / 'src/runtime_startup_services.c', TOP / 'src/runtime_playgo.c',
@@ -323,6 +341,8 @@ def run(game, out, *, startup=False, gpu=False, build_only=False):
                            'POSIX thread probe verified attributes, errno and stale handles',
                            'Offline service probe verified user ID and rejected invalid UserService and PlayGo buffers',
                            'File probe verified POSIX stat and distinct kernel and POSIX errors',
+                           'RTC probe verified clock, calendar, ticks and guest buffers',
+                           'Offline network probe verified NAT, connection and sign-in state',
                            'Guest thread probe verified stack, TLS, blocking waits and join',
                            'Guest errno probe verified independent main and worker values',
                            'Runtime: UserService initialized (user 1 logged in)',
@@ -337,6 +357,7 @@ def run(game, out, *, startup=False, gpu=False, build_only=False):
                            'Runtime: audio port 8 opened')
             checkpoints += (('GPU process: native GPU core ready (page size', 'ARM64 GPU: registered compute queue',
                              'ARM64 GPU: verified marker and shader packets and rejected invalid guest buffers',
+                             'ARM64 GPU: verified event queue delivery, timeout and guest buffers',
                              'ARM64 GPU: opened VideoOut port', 'ARM64 GPU: registered 3 display buffers',
                              'ARM64 GPU: signalled compute queue', 'Runtime: PlayGo initialized;')
                             if gpu else ('CPU and GPU memory mirrors received the same mapping changes',))

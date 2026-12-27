@@ -119,6 +119,36 @@ ABI int32_t runtime_offline_service_create(void) {
 
 ABI int32_t runtime_offline_net_initialize(void) { return 0; }
 
+ABI int32_t runtime_netctl_nat(uint32_t *info) {
+    if (!info) return BB_NETCTL_INVALID_ADDR;
+    /* The caller owns the size word. Offline STUN fails with NAT type 3. */
+    info[1] = 0;
+    info[2] = 3;
+    info[3] = 0;
+    return 0;
+}
+
+ABI int32_t runtime_netctl_state(int32_t *state) {
+    if (!state) return BB_NETCTL_INVALID_ADDR;
+    *state = 0; /* disconnected */
+    return 0;
+}
+
+ABI int32_t runtime_netctl_register(void *callback, void *arg, int32_t *id) {
+    (void)callback;
+    (void)arg;
+    if (!id) return BB_NETCTL_INVALID_ADDR;
+    *id = runtime_offline_service_create();
+    return 0;
+}
+
+ABI int32_t runtime_np_state(int32_t user, int32_t *state) {
+    (void)user;
+    if (!state) return BB_NP_INVALID_ARGUMENT;
+    *state = 1; /* local user signed out of PSN */
+    return 0;
+}
+
 ABI int32_t runtime_offline_net_pool_create(const char *name, int size, int flags) {
     (void)name;
     (void)size;
@@ -129,6 +159,14 @@ ABI int32_t runtime_offline_net_pool_create(const char *name, int size, int flag
 ABI int32_t runtime_offline_http_set_nonblock(int32_t id, int32_t enabled) {
     (void)id;
     (void)enabled;
+    return 0;
+}
+
+ABI int32_t runtime_offline_http_set_option(int32_t id, uint32_t value) {
+    /* No socket or TLS session exists in the offline provider. Options on a
+     * guest HTTP template do not change any host network settings. */
+    (void)id;
+    (void)value;
     return 0;
 }
 

@@ -26,7 +26,11 @@
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/time.h>
+#ifdef __aarch64__
+#include "arm64_counter.h"
+#else
 #include <x86intrin.h>
+#endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define PAGE 16384
 
@@ -39,6 +43,10 @@ static int32_t fail_posix(int e) { *runtime_errno()=runtime_guest_errno(e); retu
 static ABI uint64_t process_time(void) { return runtime_process_time_us(); }
 static ABI uint64_t process_time_counter(void) { return runtime_process_time_counter(); }
 static ABI uint64_t process_time_frequency(void) { return 1000000000; }
+#ifdef __aarch64__
+static ABI uint64_t read_tsc(void) { return bb_arm64_counter(); }
+static ABI uint64_t tsc_frequency(void) { return bb_arm64_counter_frequency(); }
+#else
 static ABI uint64_t read_tsc(void) { return __rdtsc(); }
 static uint64_t tsc_hz;
 static ABI uint64_t tsc_frequency(void) {
@@ -52,6 +60,7 @@ static ABI uint64_t tsc_frequency(void) {
     }
     return tsc_hz;
 }
+#endif
 /* Shared with the GPU library so flip/label timestamps use the guest's clock. */
 uint64_t runtime_tsc_frequency(void) { return tsc_frequency(); }
 /* bbport (frame stats): how often and how long the game sleeps (it polls GPU labels that way). */
@@ -356,8 +365,9 @@ void runtime_wait_report(double frames) {
  * every 0.5 ms; reported with the wait profile. A thread that never blocks but waits for the GPU
  * shows up spinning in its polling loop. */
 #define SAMPLE_SLOTS 8192
-static _Atomic uint64_t sample_keys[SAMPLE_SLOTS], sample_counts[SAMPLE_SLOTS];
+static _Atomic uint64_t sample_counts[SAMPLE_SLOTS];
 #ifndef __APPLE__ /* the sampler signals a thread by its Linux tid (tgkill) */
+static _Atomic uint64_t sample_keys[SAMPLE_SLOTS];
 static uint64_t sample_rips[SAMPLE_SLOTS], sample_callers[SAMPLE_SLOTS];
 static _Atomic uint64_t samples_total;
 /* The GPU library's code (/proc/self/maps at start): host samples outside it (libc, libstdc++)

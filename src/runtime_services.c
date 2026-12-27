@@ -14,10 +14,6 @@
 #include <arpa/inet.h>
 
 #define ORBIS_OK 0
-#define NET_CTL_NOT_CONNECTED ((int32_t)0x80412108)
-#define NET_CTL_INVALID_ADDR ((int32_t)0x80412107)
-#define NP_SIGNED_OUT ((int32_t)0x80550006)
-#define NP_INVALID_ARGUMENT ((int32_t)0x80550003)
 #define NET_ENETUNREACH ((int32_t)0x80410133)
 #define NET_EINVAL ((int32_t)0x80410116)
 #define HTTP_NETWORK ((int32_t)0x80431063)
@@ -58,33 +54,21 @@ static ABI const char *net_ntop(int af,const void *src,char *dst,uint32_t size) 
     if (af!=2) { net_errno=47; return NULL; }
     return inet_ntop(AF_INET,src,dst,size);
 }
-static ABI int32_t netctl_state(int32_t *state) { if (!state) return NET_CTL_INVALID_ADDR; *state=0; return 0; }
-static ABI int32_t netctl_info(int code,void *info) { (void)code; (void)info; return NET_CTL_NOT_CONNECTED; }
-static ABI int32_t netctl_register(void *cb,void *arg,int32_t *cid) { (void)cb; (void)arg; if (!cid) return NET_CTL_INVALID_ADDR; *cid=new_id(); return 0; }
+static ABI int32_t netctl_info(int code,void *info) { (void)code; (void)info; return BB_NETCTL_NOT_CONNECTED; }
 static ABI int32_t netctl_check(void) { return 0; }
 static ABI int32_t netctl_unregister(int cid) { (void)cid; return 0; }
-static ABI int32_t netctl_nat(uint32_t *info) {
-    if (!info) return NET_CTL_INVALID_ADDR;
-    info[1]=0; info[2]=3; info[3]=0; /* stun failed, NAT type 3, no mapped address */
-    return 0;
-}
 static ABI int32_t ok_void(void) { return 0; }
 static ABI int32_t http_fail(void) { return HTTP_NETWORK; }
 
 /* ---- NP (PSN): signed out ---- */
-static ABI int32_t np_state(int32_t user,int32_t *state) {
-    if (!state) return NP_INVALID_ARGUMENT;
-    (void)user; *state=1; /* SIGNED_OUT */
-    return 0;
-}
-static ABI int32_t np_signed_out(void) { return NP_SIGNED_OUT; }
+static ABI int32_t np_signed_out(void) { return BB_NP_SIGNED_OUT; }
 static ABI int32_t np_register(void *cb,void *arg) { (void)cb; (void)arg; return new_id(); }
 static ABI void np_register_void(void *cb,void *arg) { (void)cb; (void)arg; }
 static ABI int32_t np_request(const void *param) { (void)param; return new_id(); }
 static ABI int32_t np_request_ctx(int32_t ctx,const void *param) { (void)ctx; (void)param; return new_id(); }
-static ABI int32_t np_poll(int32_t request,int32_t *result) { (void)request; if (result) *result=NP_SIGNED_OUT; return 0; }
+static ABI int32_t np_poll(int32_t request,int32_t *result) { (void)request; if (result) *result=BB_NP_SIGNED_OUT; return 0; }
 static ABI int32_t np_compare(const void *a,const void *b) {
-    if (!a || !b) return NP_INVALID_ARGUMENT;
+    if (!a || !b) return BB_NP_INVALID_ARGUMENT;
     return memcmp(a,b,16) ? (int32_t)0x80550609 : 0; /* NP_UTIL NOT_MATCH */
 }
 
@@ -261,24 +245,24 @@ static const RuntimeExport exports[]={
     {"sceNetSocketClose",net_unreachable}, {"sceNetSocketAbort",net_unreachable},
     {"sceNetEpollControl",net_unreachable}, {"sceNetEpollWait",net_unreachable}, {"sceNetEpollAbort",net_unreachable},
     {"sceNetResolverStartNtoa",net_unreachable}, {"sceNetResolverStartAton",net_unreachable},
-    {"sceNetCtlGetState",netctl_state}, {"sceNetCtlGetInfo",netctl_info},
-    {"sceNetCtlRegisterCallback",netctl_register}, {"sceNetCtlCheckCallback",netctl_check},
-    {"sceNetCtlUnregisterCallback",netctl_unregister}, {"sceNetCtlGetNatInfo",netctl_nat},
+    {"sceNetCtlGetState",runtime_netctl_state}, {"sceNetCtlGetInfo",netctl_info},
+    {"sceNetCtlRegisterCallback",runtime_netctl_register}, {"sceNetCtlCheckCallback",netctl_check},
+    {"sceNetCtlUnregisterCallback",netctl_unregister}, {"sceNetCtlGetNatInfo",runtime_netctl_nat},
     {"sceSslInit",runtime_offline_service_create}, {"sceSslTerm",ok_void},
     {"sceHttpInit",runtime_offline_service_create}, {"sceHttpTerm",ok_void},
     {"sceHttpCreateTemplate",runtime_offline_service_create}, {"sceHttpDeleteTemplate",ok_void},
     {"sceHttpCreateConnectionWithURL",runtime_offline_service_create},
     {"sceHttpCreateRequestWithURL",runtime_offline_service_create},
     {"sceHttpSendRequest",http_fail}, {"sceHttpCreateEpoll",runtime_offline_http_create_epoll},
-    {"sceHttpSetNonblock",runtime_offline_http_set_nonblock}, {"sceHttpSetConnectTimeOut",ok_void},
-    {"sceHttpsEnableOption",ok_void}, {"sceHttpsDisableOption",ok_void},
+    {"sceHttpSetNonblock",runtime_offline_http_set_nonblock}, {"sceHttpSetConnectTimeOut",runtime_offline_http_set_option},
+    {"sceHttpsEnableOption",runtime_offline_http_set_option}, {"sceHttpsDisableOption",runtime_offline_http_set_option},
     {"sceHttpAddRequestHeader",runtime_offline_http_add_header}, {"sceHttpSetRequestContentLength",ok_void},
     {"sceHttpDeleteConnection",ok_void}, {"sceHttpDeleteRequest",ok_void},
     {"sceHttpAbortWaitRequest",ok_void}, {"sceHttpDestroyEpoll",ok_void},
     {"sceHttpSetEpoll",ok_void}, {"sceHttpUnsetEpoll",ok_void}, {"sceHttpWaitRequest",runtime_offline_http_wait},
     {"sceHttpGetStatusCode",http_fail}, {"sceHttpGetResponseContentLength",http_fail},
     {"sceHttpReadData",http_fail},
-    {"sceNpGetState",np_state}, {"sceNpGetOnlineId",np_signed_out}, {"sceNpGetNpId",np_signed_out},
+    {"sceNpGetState",runtime_np_state}, {"sceNpGetOnlineId",np_signed_out}, {"sceNpGetNpId",np_signed_out},
     {"sceNpRegisterStateCallback",np_register}, {"sceNpUnregisterStateCallback",ok_void},
     {"sceNpRegisterGamePresenceCallback",np_register_void}, {"sceNpRegisterPlusEventCallback",np_register},
     {"sceNpUnregisterPlusEventCallback",ok_void}, {"sceNpCheckCallback",ok_void},
